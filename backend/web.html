@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Repertório · Biblioteca</title>
+  <style>
+    *{box-sizing:border-box}
+    body{background:#f7f7f1;color:#172f32;font:16px/1.55 system-ui,-apple-system,sans-serif;margin:0}
+    main{max-width:1040px;padding:32px 4vw 64px;margin:auto}
+    header{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;border-bottom:1px solid #b9ccc4;padding-bottom:14px}
+    .brand{color:#146450;font-weight:700;letter-spacing:2px;font-size:13px}
+    h1,h2{font-family:Georgia,serif;font-weight:400;line-height:1.2}
+    h1{font-size:38px;margin:22px 0 6px}
+    h2{font-size:21px;margin:8px 0}
+    nav{display:flex;gap:8px;flex-wrap:wrap;margin:18px 0}
+    button,input,select{background:#fff;border:1px solid #aabcb5;border-radius:8px;padding:9px 13px;font:inherit;color:inherit}
+    button{cursor:pointer;font-size:14px}
+    button.primary,button[aria-pressed=true]{background:#134f47;border-color:#134f47;color:#fff}
+    button:disabled{opacity:.6;cursor:not-allowed}
+    .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+    .grow{flex:1;min-width:220px}
+    .panel{background:#fff;border:1px solid #d5e0da;border-radius:10px;padding:18px;margin:14px 0}
+    .card{border-top:1px solid #d2ddd7;padding:16px 0}
+    .card:first-child{border-top:0}
+    .meta{color:#146450;font-size:12px;font-weight:650;letter-spacing:.4px}
+    .warn{background:#fff3e8;border:1px solid #e1a87e;color:#823514;padding:10px 14px;border-radius:8px;margin:10px 0;font-size:14px}
+    .ok{background:#e7f4ef;border:1px solid #9ec9b9;color:#144d3f;padding:10px 14px;border-radius:8px;margin:10px 0;font-size:14px}
+    .core{background:#e1f3ed;padding:8px 10px;border-radius:6px;margin:6px 0;white-space:pre-wrap}
+    .ctx{color:#4d6160;font-size:14px;white-space:pre-wrap}
+    .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;background:#edf2ef;color:#1b4d41;margin-right:6px}
+    .badge.err{background:#fdecea;color:#8c2a1e}
+    code{font-size:13px;color:#5e4914}
+    .hidden{display:none}
+    .muted{color:#526766;font-size:14px}
+    .auth-box{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+    table{width:100%;border-collapse:collapse;font-size:14px}
+    th,td{text-align:left;padding:10px 8px;border-bottom:1px solid #e1e8e4;vertical-align:top}
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <span class="brand">REPERTÓRIO &nbsp;/&nbsp; BIBLIOTECA</span>
+    <span id="health-status" class="muted">Verificando serviço…</span>
+  </header>
+
+  <h1>Acervo e busca</h1>
+  <p class="muted">Interface web leve consumindo a mesma API do sincronizador e da extensão do VS Code.</p>
+
+  <section id="auth-panel" class="panel hidden" aria-label="Autenticação">
+    <div class="auth-box">
+      <strong>Token do dispositivo:</strong>
+      <input id="token-input" type="password" class="grow" placeholder="rep_... (guardado apenas nesta aba)">
+      <button id="token-save" class="primary" type="button">Conectar</button>
+      <button id="token-clear" type="button">Limpar</button>
+    </div>
+    <p id="auth-msg" class="muted" style="margin:6px 0 0"></p>
+  </section>
+
+  <nav role="tablist">
+    <button type="button" data-tab="search" aria-pressed="true">Buscar evidências</button>
+    <button type="button" data-tab="upload" aria-pressed="false">Enviar novo arquivo</button>
+    <button type="button" data-tab="items" aria-pressed="false">Acervo e histórico</button>
+  </nav>
+
+  <section id="tab-search" class="panel">
+    <form id="search-form" class="row">
+      <input id="q" type="search" class="grow" placeholder="Pergunte em português ou busque nas notas…" required>
+      <select id="scope" aria-label="Escopo da busca">
+        <option value="all">Tudo (notas + PDFs)</option>
+        <option value="documents">Só artigos (PDF)</option>
+        <option value="notes">Só notas pessoais</option>
+      </select>
+      <select id="mode" aria-label="Modo de busca">
+        <option value="hybrid">Híbrida (padrão)</option>
+        <option value="paragraphs">Parágrafos + contexto (rápida)</option>
+        <option value="refined">Refinada</option>
+        <option value="rerank">Cross-Encoder</option>
+        <option value="semantic">Semântica</option>
+        <option value="notes">Notas</option>
+      </select>
+      <select id="work-filter" aria-label="Filtrar por obra">
+        <option value="">Todas as obras</option>
+      </select>
+      <button class="primary" type="submit">Buscar</button>
+    </form>
+    <div id="search-feedback"></div>
+    <div id="search-results"></div>
+  </section>
+
+  <section id="tab-upload" class="panel hidden">
+    <h2 style="margin-top:0">Importar novo arquivo</h2>
+    <p class="muted">Aceita <code>.md</code>, <code>.pdf</code> e <code>.bib</code> (máx. 32 MiB). Arquivos enviados aqui entram em uma pasta <code>web-upload</code> separada com revisão inicial (<code>base_version=0</code>), preservando o controle dos arquivos sincronizados pelo computador.</p>
+    <form id="upload-form" class="row">
+      <input id="upload-file" type="file" accept=".md,.pdf,.bib" required>
+      <input id="upload-path" type="text" class="grow" placeholder="Caminho relativo (ex.: artigos/estudo.pdf)" required>
+      <input id="upload-key" type="text" placeholder="Chave BibTeX (opcional)">
+      <button class="primary" type="submit">Enviar</button>
+    </form>
+    <div id="upload-feedback"></div>
+  </section>
+
+  <section id="tab-items" class="panel hidden">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <h2 style="margin:0">Itens armazenados</h2>
+      <button id="items-refresh" type="button">Atualizar lista</button>
+    </div>
+    <div id="items-feedback"></div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr><th>Arquivo / Título</th><th>Tipo</th><th>Versão</th><th>Indexação</th><th>Obras</th><th>Ações</th></tr>
+        </thead>
+        <tbody id="items-body"></tbody>
+      </table>
+    </div>
+    <div id="versions-panel" class="hidden" style="margin-top:16px"></div>
+  </section>
+</main>
+
+<script>
+const TOKEN_KEY = 'repertorio_bearer_token';
+let worksCache = [];
+let webFolderId = null;
+
+const el = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const getToken = () => sessionStorage.getItem(TOKEN_KEY) || '';
+
+function authHeaders(extra = {}) {
+  const token = getToken();
+  return token ? { ...extra, Authorization: `Bearer ${token}` } : extra;
+}
+
+async function apiFetch(url, options = {}) {
+  const headers = authHeaders(options.headers || {});
+  const resp = await fetch(url, { ...options, headers });
+  if (resp.status === 401) {
+    el('auth-panel').classList.remove('hidden');
+    el('auth-msg').textContent = 'Autenticação necessária. Informe um token válido emitido para este dispositivo.';
+  }
+  return resp;
+}
+
+function showMsg(targetId, text, cls = 'muted') {
+  el(targetId).innerHTML = text ? `<div class="${cls}">${esc(text)}</div>` : '';
+}
+
+function switchTab(name) {
+  document.querySelectorAll('nav button[data-tab]').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(btn.dataset.tab === name));
+  });
+  ['search', 'upload', 'items'].forEach(t => {
+    el(`tab-${t}`).classList.toggle('hidden', t !== name);
+  });
+  if (name === 'items') loadItems();
+}
+
+async function sha256Hex(buffer) {
+  const hash = await crypto.subtle.digest('SHA-256', buffer);
+  return [...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function refreshHealthAndWorks() {
+  try {
+    const hResp = await apiFetch('/health');
+    if (hResp.ok) {
+      const h = await hResp.json();
+      if (typeof h.items === 'number') {
+        el('health-status').textContent = `${h.items} itens · ${h.works} obras · ${h.pending_extractions} pendentes · ${h.failed_extractions} erros`;
+      } else {
+        el('health-status').textContent = 'API ativa (modo autenticado)';
+        el('auth-panel').classList.remove('hidden');
+      }
+    }
+    const wResp = await apiFetch('/v1/works');
+    if (wResp.ok) {
+      const data = await wResp.json();
+      worksCache = data.works || [];
+      const select = el('work-filter');
+      const current = select.value;
+      select.innerHTML = '<option value="">Todas as obras</option>' + worksCache.map(
+        w => `<option value="${esc(w.citation_key)}">@${esc(w.citation_key)} — ${esc(w.title)}</option>`
+      ).join('');
+      select.value = current;
+    }
+  } catch (err) {
+    el('health-status').textContent = 'Falha ao conectar à API';
+  }
+}
+
+async function runSearch(ev) {
+  ev.preventDefault();
+  const query = el('q').value.trim();
+  if (!query) return;
+  showMsg('search-feedback', 'Buscando…');
+  el('search-results').innerHTML = '';
+  const body = {
+    query,
+    mode: el('mode').value,
+    scope: el('scope').value,
+    limit: 5,
+  };
+  const key = el('work-filter').value;
+  if (key) body.citation_key = key;
+  const resp = await apiFetch('/v1/search', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    showMsg('search-feedback', data.detail || `Erro HTTP ${resp.status}`, 'warn');
+    return;
+  }
+  if (!data.index_ready) {
+    showMsg('search-feedback', 'Índice de PDFs ainda não está pronto para este modo.', 'warn');
+    return;
+  }
+  if (data.warning) {
+    showMsg('search-feedback', data.warning, 'warn');
+  } else {
+    showMsg('search-feedback', `${data.results.length} resultado(s)`, 'muted');
+  }
+  el('search-results').innerHTML = (data.results || []).map(hit => {
+    const score = hit.logit != null ? `logit ${hit.logit.toFixed(3)}` :
+                  hit.rrf != null ? `RRF ${hit.rrf.toFixed(5)}` :
+                  hit.score != null ? `cosseno ${hit.score.toFixed(3)}` : '';
+    const ctx = hit.context;
+    const textHtml = ctx
+      ? `${ctx.section ? `<div class="meta">${esc(ctx.section)}</div>` : ''}
+         ${ctx.before ? `<div class="ctx">${esc(ctx.before)}</div>` : ''}
+         <div class="core">${esc(hit.text)}</div>
+         ${ctx.after ? `<div class="ctx">${esc(ctx.after)}</div>` : ''}`
+      : `<div class="ctx" style="color:#172f32">${esc(hit.text)}</div>`;
+    return `<article class="card">
+      <div class="meta">
+        <span class="badge">${hit.kind === 'note' ? 'Nota pessoal' : 'PDF'}</span>
+        ${hit.citation_key ? `<code>@${esc(hit.citation_key)}</code>` : ''}
+        ${hit.page != null ? ` · p. ${hit.page}` : ''}
+        ${hit.kind !== 'note' ? (hit.ocr ? ' · <span class="badge">OCR</span>' : ` · <span class="badge">${esc(hit.extraction_mode || 'texto')}</span>`) : ''}
+        ${(hit.tags || []).map(t => `<span class="badge">#${esc(t)}</span>`).join('')}
+        ${hit.revision != null ? ` · v${hit.revision}` : ''}
+        ${score ? ` · ${esc(score)}` : ''}
+      </div>
+      <h2>${esc(hit.title)}</h2>
+      ${textHtml}
+    </article>`;
+  }).join('') || '<p class="muted">Nenhum trecho encontrado.</p>';
+}
+
+async function ensureWebFolder() {
+  if (webFolderId) return webFolderId;
+  const listResp = await apiFetch('/v1/folders');
+  if (listResp.ok) {
+    const data = await listResp.json();
+    const found = (data.folders || []).find(f => f.label === 'web-upload');
+    if (found) {
+      webFolderId = found.folder_id;
+      return webFolderId;
+    }
+  }
+  const createResp = await apiFetch('/v1/folders', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ device_name: 'interface-web', label: 'web-upload' }),
+  });
+  const created = await createResp.json().catch(() => ({}));
+  if (!createResp.ok) {
+    throw new Error(created.detail || `Erro ao criar pasta web-upload (${createResp.status})`);
+  }
+  webFolderId = created.folder_id;
+  return webFolderId;
+}
+
+async function runUpload(ev) {
+  ev.preventDefault();
+  const file = el('upload-file').files[0];
+  const relPath = el('upload-path').value.trim();
+  const key = el('upload-key').value.trim();
+  if (!file || !relPath) return;
+  showMsg('upload-feedback', 'Calculando SHA-256 e enviando…');
+  try {
+    const buf = await file.arrayBuffer();
+    const sha = await sha256Hex(buf);
+    const folderId = await ensureWebFolder();
+    const form = new FormData();
+    form.append('file', file);
+    form.append('folder_id', folderId);
+    form.append('relative_path', relPath);
+    form.append('sha256', sha);
+    form.append('base_version', '0');
+    if (key) form.append('citation_keys', key);
+
+    const resp = await apiFetch('/v1/imports', { method: 'POST', body: form });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      showMsg('upload-feedback', data.detail || `Erro HTTP ${resp.status}`, 'warn');
+      return;
+    }
+    showMsg('upload-feedback',
+      `Salvo: ${data.relative_path} (v${data.revision}, status de indexação: ${data.extraction_status}).`,
+      'ok');
+    refreshHealthAndWorks();
+  } catch (err) {
+    showMsg('upload-feedback', String(err.message || err), 'warn');
+  }
+}
+
+async function loadItems() {
+  showMsg('items-feedback', 'Carregando…');
+  const resp = await apiFetch('/v1/items');
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    showMsg('items-feedback', data.detail || `Erro HTTP ${resp.status}`, 'warn');
+    return;
+  }
+  showMsg('items-feedback', `${data.total} item(ns) no acervo.`, 'muted');
+  el('items-body').innerHTML = (data.items || []).map(item => {
+    const badgeCls = item.extraction_status === 'error' ? 'badge err' : 'badge';
+    const keys = (item.citation_keys || []).map(k => `<code>@${esc(k)}</code>`).join(' ') || '—';
+    const actions = [
+      `<button type="button" onclick="viewVersions('${esc(item.item_id)}')">Versões</button>`,
+    ];
+    if (item.kind === 'document') {
+      actions.push(`<button type="button" onclick="reindexItem('${esc(item.item_id)}')">Reindexar</button>`);
+      actions.push(`<button type="button" onclick="linkPrompt('${esc(item.item_id)}')">Vincular obra</button>`);
+    }
+    return `<tr>
+      <td><strong>${esc(item.title)}</strong><div class="muted">${esc(item.relative_path || item.item_id)}</div></td>
+      <td>${esc(item.kind)}</td>
+      <td>v${item.current_version}</td>
+      <td><span class="${badgeCls}">${esc(item.extraction_status)}</span></td>
+      <td>${keys}</td>
+      <td class="row">${actions.join('')}</td>
+    </tr>`;
+  }).join('');
+}
+
+window.viewVersions = async function(itemId) {
+  const resp = await apiFetch(`/v1/items/${encodeURIComponent(itemId)}/versions`);
+  const data = await resp.json().catch(() => ({}));
+  const panel = el('versions-panel');
+  panel.classList.remove('hidden');
+  if (!resp.ok) {
+    panel.innerHTML = `<div class="warn">${esc(data.detail || `Erro HTTP ${resp.status}`)}</div>`;
+    return;
+  }
+  panel.innerHTML = `<h3>Histórico: ${esc(data.title)}</h3>` + (data.versions || []).map(v =>
+    `<div class="card row" style="justify-content:space-between">
+      <div><strong>v${v.revision}</strong> · <span class="badge ${v.extraction_status === 'error' ? 'err' : ''}">${esc(v.extraction_status)}</span>
+      <span class="muted">${esc(v.created_at)} · ${v.byte_count} bytes</span>
+      ${v.error ? `<div class="warn">${esc(v.error)}</div>` : ''}</div>
+      <button type="button" onclick="downloadVersion('${esc(itemId)}', ${v.revision}, '${esc((data.relative_path || 'arquivo').split('/').pop())}')">Baixar</button>
+    </div>`
+  ).join('');
+};
+
+window.downloadVersion = async function(itemId, rev, filename) {
+  const resp = await apiFetch(`/v1/items/${encodeURIComponent(itemId)}/versions/${rev}/content`);
+  if (!resp.ok) {
+    showMsg('items-feedback', `Erro ao baixar v${rev}: HTTP ${resp.status}`, 'warn');
+    return;
+  }
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+window.reindexItem = async function(itemId) {
+  const resp = await apiFetch(`/v1/items/${encodeURIComponent(itemId)}/reindex`, { method: 'POST' });
+  const data = await resp.json().catch(() => ({}));
+  showMsg('items-feedback', resp.ok ? 'Reindexação enfileirada.' : (data.detail || `Erro HTTP ${resp.status}`), resp.ok ? 'ok' : 'warn');
+  if (resp.ok) loadItems();
+};
+
+window.linkPrompt = async function(itemId) {
+  const key = prompt('Informe a chave BibTeX para vincular a este PDF:');
+  if (!key || !key.trim()) return;
+  const resp = await apiFetch(`/v1/items/${encodeURIComponent(itemId)}/works`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ citation_key: key.trim() }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  showMsg('items-feedback', resp.ok ? `Vinculado a @${key.trim()}.` : (data.detail || `Erro HTTP ${resp.status}`), resp.ok ? 'ok' : 'warn');
+  if (resp.ok) loadItems();
+};
+
+document.querySelectorAll('nav button[data-tab]').forEach(btn => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+});
+el('search-form').addEventListener('submit', runSearch);
+el('upload-form').addEventListener('submit', runUpload);
+el('upload-file').addEventListener('change', () => {
+  const f = el('upload-file').files[0];
+  if (f && !el('upload-path').value.trim()) {
+    const lower = f.name.toLowerCase();
+    const prefix = lower.endsWith('.pdf') ? 'artigos/' : lower.endsWith('.bib') ? 'referencias/' : 'notas/';
+    el('upload-path').value = prefix + f.name;
+  }
+});
+el('items-refresh').addEventListener('click', loadItems);
+el('token-save').addEventListener('click', () => {
+  sessionStorage.setItem(TOKEN_KEY, el('token-input').value.trim());
+  el('auth-msg').textContent = 'Token salvo apenas nesta aba.';
+  refreshHealthAndWorks();
+});
+el('token-clear').addEventListener('click', () => {
+  sessionStorage.removeItem(TOKEN_KEY);
+  el('token-input').value = '';
+  el('auth-msg').textContent = 'Token removido.';
+});
+if (getToken()) el('token-input').value = getToken();
+refreshHealthAndWorks();
+</script>
+</body>
+</html>

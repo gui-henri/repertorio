@@ -1,0 +1,16 @@
+# Substitua biblioteca.seu-dominio.com pelo domínio apontando para a VPS.
+# O Caddy emite e renova o certificado HTTPS automaticamente.
+biblioteca.seu-dominio.com {
+    request_body {
+        max_size 34MB
+    }
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+
+    reverse_proxy 127.0.0.1:8765
+}

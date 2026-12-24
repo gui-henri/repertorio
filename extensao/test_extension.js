@@ -1,0 +1,496 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { execFileSync, spawn } = require('node:child_process');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { after, before, describe, it } = require('node:test');
+
+const { ApiError, RepertorioClient } = require('./apiClient');
+const {
+  buildNoteTemplate,
+  formatCitation,
+  formatClaimVerificationMarkdown,
+  formatEvidenceMarkdown,
+  formatLocalDate,
+  formatWorkHover,
+  isFreeWritingPath,
+  rules,
+  slugifyTitle,
+} = require('./core');
+const { extractCitations, extractSentenceAt, lintDocument, maskNonProse } = require('./linter');
+const { LocalEngine, resolvePaths } = require('./localServer');
+const { syncFolder, validateWatchDir } = require('./sync');
+
+const REPO_ROOT = path.resolve(__dirname, '..');
+const PROJECT_ROOT = path.resolve(REPO_ROOT, '..');
+const CODEX_PY = path.join(
+  os.homedir(),
+  '.cache', 'codex-runtimes', 'codex-primary-runtime', 'dependencies', 'python', 'python.exe',
+);
+const PYTHON = process.env.REPERTORIO_TEST_PYTHON || (fs.existsSync(CODEX_PY) ? CODEX_PY : 'python');
+
+function wait(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+describe('core.js unit tests', () => {
+  it('formats citations for Markdown, Typst and LaTeX', () => {
+    assert.equal(formatCitation('cavalcanti2025', 'texto.tex'), '\\cite{cavalcanti2025}');
+    assert.equal(formatCitation('cavalcanti2025', 'texto.typ'), '@cavalcanti2025');
+    assert.equal(formatCitation('cavalcanti2025', 'texto.md'), '[@cavalcanti2025]');
+    assert.equal(formatCitation('', 'texto.md'), '');
+  });
+
+  it('formats evidence markdown with context and warning', () => {
+    const md = formatEvidenceMarkdown({
+      title: 'Midd4VC',
+      citation_key: 'cavalcanti2025',
+      page: 5,
+      ocr: true,
+      revision: 1,
+      doi: '10.1109/ISC266238.2025.11293262',
+      logit: 1.087,
+      text: 'Main passage text.',
+      warning: 'Possível evidência insuficiente.',
+      context: {
+        section: '3.1 Load Balancing',
+        before: 'Sentence before.',
+        after: 'Sentence after.',
+      },
+    }, 'balanceamento?', 'refined');
+    assert.match(md, /# Midd4VC/);
+    assert.match(md, /`@cavalcanti2025`/);
+    assert.match(md, /p\. 5/);
+    assert.match(md, /OCR/);
+    assert.match(md, /3\.1 Load Balancing/);
+    assert.match(md, /Main passage text\./);
+    assert.match(md, /Sentence before\./);
+    assert.match(md, /Sentence after\./);
+    assert.match(md, /Possível evidência insuficiente/);
+  });
+
+  it('formats work hover and detects free-writing paths', () => {
+    const hover = formatWorkHover({
+      citation_key: 'gong2023',
+      title: 'Edge Vehicular Cloud',
+      year: 2023,
+      entry_type: 'article',
+      doi: '10.1/gong',
+      metadata: { author: 'Alice and Bob', journal: 'IEEE IoT' },
+    });
+    assert.match(hover, /\*\*Edge Vehicular Cloud\*\*/);
+    assert.match(hover, /2023 · IEEE IoT/);
+    assert.match(hover, /Alice · Bob/);
+    assert.match(hover, /DOI: 10\.1\/gong/);
+
+    assert.equal(isFreeWritingPath('E:/mestrado/repertorio/notas/ideia.md'), true);
+    assert.equal(isFreeWritingPath('E:/mestrado/repertorio/piloto/01.md'), true);
+    assert.equal(isFreeWritingPath('E:/mestrado/projeto/dissertacao.typ'), false);
+    assert.ok(rules.length >= 4);
+  });
+
+  it('builds new note template with local date, slug and tags', () => {
+    const fixedDate = new Date(2026, 11, 24, 23, 30, 0);
+    assert.deepEqual(formatLocalDate(fixedDate), { iso: '2026-12-24', br: '24/12/2026' });
+    assert.equal(slugifyTitle('Ideia: Latência de Cauda!'), 'ideia-latencia-de-cauda');
+    const tpl = buildNoteTemplate({
+      title: 'Ideia para o blog',
+      tags: ['Blog', '#sistemas', 'blog'],
+      date: fixedDate,
+    });
+    assert.match(tpl, /^---\ndata: 2026-12-24\ntags: \[blog, sistemas\]\n---/);
+    assert.match(tpl, /# Ideia para o blog/);
+    assert.match(tpl, /_24\/12\/2026_/);
+
+    const noteMd = formatEvidenceMarkdown({
+      kind: 'note',
+      title: 'Minha reflexão',
+      relative_path: 'notas/blog/reflexao.md',
+      tags: ['blog'],
+      text: 'Texto livre.',
+    }, 'reflexão', 'hybrid');
+    assert.match(noteMd, /Nota pessoal/);
+    assert.match(noteMd, /não uma fonte publicada/);
+  });
+
+  it('resolves self-contained .repertorio/models layout', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rep-paths-'));
+    try {
+      fs.mkdirSync(path.join(tmp, '.repertorio', 'models', 'e5'), { recursive: true });
+      fs.mkdirSync(path.join(tmp, '.repertorio', 'models', 'runtime'), { recursive: true });
+      fs.mkdirSync(path.join(tmp, '.repertorio', 'models', 'ocr'), { recursive: true });
+      fs.writeFileSync(path.join(tmp, '.repertorio', 'models', 'e5', 'model.onnx'), 'mock');
+      const p = resolvePaths({ libraryDir: tmp, workspaceFolders: [] });
+      assert.equal(p.libraryRoot, tmp);
+      assert.equal(p.dataDir, path.join(tmp, '.repertorio'));
+      assert.equal(p.modelsDir, path.join(tmp, '.repertorio', 'models'));
+      assert.equal(p.depsDir, path.join(tmp, '.repertorio', 'models', 'runtime'));
+      assert.equal(p.ocrDir, path.join(tmp, '.repertorio', 'models', 'ocr'));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('apiClient.js + sync.js integration tests against live uvicorn', () => {
+  let tmpDir;
+  let dataDir;
+  let serverProc;
+  let baseUrl;
+  let token;
+  let tokenId;
+
+  before(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'repertorio-ext-test-'));
+    dataDir = path.join(tmpDir, 'data');
+
+    const tokenOut = execFileSync(
+      PYTHON,
+      ['-B', '-X', 'utf8', path.join(REPO_ROOT, 'backend', 'tokens.py'), '--data', dataDir, 'criar', 'vscode-teste'],
+      { encoding: 'utf8' },
+    );
+    const jsonBlock = tokenOut.slice(tokenOut.indexOf('{'), tokenOut.lastIndexOf('}') + 1);
+    const issued = JSON.parse(jsonBlock);
+    token = issued.token;
+    tokenId = issued.token_id;
+
+    const port = 18771;
+    baseUrl = `http://127.0.0.1:${port}`;
+    serverProc = spawn(
+      PYTHON,
+      [
+        '-B', '-X', 'utf8',
+        path.join(REPO_ROOT, 'backend', 'server.py'),
+        '--host', '127.0.0.1',
+        '--port', String(port),
+        '--data', dataDir,
+        '--require-auth',
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(`${baseUrl}/health`);
+        if (res.ok) return;
+      } catch {
+        // Ainda iniciando
+      }
+      await wait(150);
+    }
+    throw new Error('Servidor temporário não respondeu em /health dentro do prazo.');
+  });
+
+  after(async () => {
+    if (serverProc && !serverProc.killed) {
+      serverProc.kill();
+      await wait(400);
+    }
+    if (tmpDir) {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // Windows pode liberar handles alguns ms depois
+      }
+    }
+  });
+
+  it('handles unauthenticated health, auth enforcement, CRUD, conflict and sync', async () => {
+    const anon = new RepertorioClient({ baseUrl });
+    const hAnon = await anon.health();
+    assert.deepEqual(hAnon, { status: 'ok' });
+    await assert.rejects(() => anon.listWorks(), err => err instanceof ApiError && err.status === 401);
+
+    const client = new RepertorioClient({ baseUrl, getToken: async () => token });
+    const hAuth = await client.health();
+    assert.equal(hAuth.items, 0);
+
+    // Escopo de sync bloqueia raiz do projeto e repertorio/
+    assert.throws(() => validateWatchDir(REPO_ROOT));
+    assert.throws(() => validateWatchDir(PROJECT_ROOT));
+
+    // Sincronização de pasta autorizada com subpastas
+    const watchDir = path.join(tmpDir, 'pasta-autorizada');
+    const stateFile = path.join(tmpDir, 'sync-state.json');
+    fs.mkdirSync(path.join(watchDir, 'notas'), { recursive: true });
+    fs.mkdirSync(path.join(watchDir, 'referencias'), { recursive: true });
+    fs.mkdirSync(path.join(watchDir, 'artigos'), { recursive: true });
+
+    const notePath = path.join(watchDir, 'notas', 'ideia.md');
+    const v1 = Buffer.from('# Ideia v1\nPrimeira versao da nota.\n', 'utf8');
+    fs.writeFileSync(notePath, v1);
+    fs.writeFileSync(
+      path.join(watchDir, 'referencias', 'base.bib'),
+      '@article{obra2026,title={Obra Integracao},year=2026,doi={10.1000/obra}}',
+    );
+    fs.writeFileSync(path.join(watchDir, 'artigos', 'mock.pdf'), '%PDF-1.4 mock content');
+    fs.writeFileSync(path.join(watchDir, '.oculta.md'), 'ignorar');
+    fs.writeFileSync(path.join(watchDir, 'temp.tmp'), 'ignorar');
+
+    const cycle1 = await syncFolder(watchDir, client, stateFile, {
+      deviceName: 'vscode-teste',
+      label: 'pasta-ext',
+      requireStability: true,
+    });
+    assert.equal(cycle1.report['notas/ideia.md'].status, 'aguardando_estabilidade');
+    assert.equal(cycle1.report['.oculta.md'], undefined);
+    assert.equal(cycle1.report['temp.tmp'], undefined);
+
+    const cycle2 = await syncFolder(watchDir, client, stateFile, {
+      deviceName: 'vscode-teste',
+      label: 'pasta-ext',
+      requireStability: true,
+      previous: cycle1.current,
+    });
+    assert.equal(cycle2.report['notas/ideia.md'].status, 'enviado');
+    assert.equal(cycle2.report['referencias/base.bib'].status, 'enviado');
+    assert.equal(cycle2.report['artigos/mock.pdf'].status, 'enviado');
+    const noteItemId = cycle2.report['notas/ideia.md'].item_id;
+    const folderId = cycle2.state.folder_id;
+
+    // Works endpoint retorna obra cadastrada via BibTeX
+    const works = await client.listWorks('obra');
+    assert.equal(works.total, 1);
+    assert.equal(works.works[0].citation_key, 'obra2026');
+
+    // Reenvio sem mudanças não duplica
+    const cycle3 = await syncFolder(watchDir, client, stateFile, {
+      deviceName: 'vscode-teste',
+      label: 'pasta-ext',
+      requireStability: true,
+      previous: cycle2.current,
+    });
+    assert.equal(cycle3.report['notas/ideia.md'].status, 'inalterado');
+
+    // Edição gera revisão 2
+    const v2 = Buffer.from('# Ideia v2\nSegunda versao editada.\n', 'utf8');
+    fs.writeFileSync(notePath, v2);
+    const cycle4 = await syncFolder(watchDir, client, stateFile, {
+      deviceName: 'vscode-teste',
+      label: 'pasta-ext',
+      requireStability: false,
+    });
+    assert.equal(cycle4.report['notas/ideia.md'].revision, 2);
+
+    // Conflito com base antiga retorna 409
+    const badBytes = Buffer.from('# Conflito\n', 'utf8');
+    await assert.rejects(
+      () => client.importFile({
+        folderId,
+        relativePath: 'notas/ideia.md',
+        bytes: badBytes,
+        sha256: crypto.createHash('sha256').update(badBytes).digest('hex'),
+        baseVersion: 1,
+      }),
+      err => err instanceof ApiError && err.status === 409,
+    );
+
+    // Histórico e conteúdo de v1 e v2 preservados
+    const versions = await client.getItemVersions(noteItemId);
+    assert.deepEqual(versions.versions.map(v => v.revision), [1, 2]);
+    const c1 = await client.getVersionContent(noteItemId, 1);
+    assert.deepEqual(c1.bytes, v1);
+
+    // Exclusão local não apaga a cópia remota
+    fs.unlinkSync(notePath);
+    await syncFolder(watchDir, client, stateFile, {
+      deviceName: 'vscode-teste',
+      label: 'pasta-ext',
+      requireStability: false,
+    });
+    const c2 = await client.getVersionContent(noteItemId, 2);
+    assert.deepEqual(c2.bytes, v2);
+
+    // Revogação do token bloqueia imediatamente
+    execFileSync(
+      PYTHON,
+      ['-B', '-X', 'utf8', path.join(REPO_ROOT, 'backend', 'tokens.py'), '--data', dataDir, 'revogar', tokenId],
+      { encoding: 'utf8' },
+    );
+    await assert.rejects(() => client.listWorks(), err => err instanceof ApiError && err.status === 401);
+  });
+});
+
+describe('LocalEngine automatic lifecycle tests', () => {
+  it('starts on a free port, serves requests, and stops cleanly', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repertorio-local-eng-'));
+    const dataDir = path.join(tmp, 'lib');
+    const engine = new LocalEngine({
+      getOptions: () => ({
+        extensionPath: REPO_ROOT,
+        workspaceFolders: [PROJECT_ROOT],
+        libraryDir: dataDir,
+        modelsDir: path.join(tmp, 'no-models'),
+      }),
+    });
+    try {
+      const info = await engine.ensureRunning();
+      assert.ok(engine.isRunning());
+      assert.ok(info.port > 0);
+      assert.equal(info.dataDir, path.join(dataDir, '.repertorio'));
+
+      const client = new RepertorioClient({ baseUrl: info.url });
+      const h = await client.health();
+      assert.equal(h.status, 'ok');
+      assert.equal(h.models.e5, false);
+      assert.equal(h.models.cross, false);
+
+      const folder = await client.registerFolder('pc-local', 'notas');
+      const body = Buffer.from('# Local\nMotor iniciado automaticamente.\n', 'utf8');
+      const imp = await client.importFile({
+        folderId: folder.folder_id,
+        relativePath: 'notas/local.md',
+        bytes: body,
+        baseVersion: 0,
+      });
+      assert.equal(imp.revision, 1);
+
+      const got = await client.getVersionContent(imp.item_id, 1);
+      assert.deepEqual(got.bytes, body);
+    } finally {
+      await engine.stop();
+      assert.equal(engine.isRunning(), false);
+      await wait(300);
+      try {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      } catch {
+        // Liberação tardia de handle no Windows
+      }
+    }
+  });
+
+  it('handles stop/restart during startup quickly without 20s hang', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'repertorio-local-rst-'));
+    const dataDir = path.join(tmp, 'lib');
+    const engine = new LocalEngine({
+      getOptions: () => ({
+        extensionPath: REPO_ROOT,
+        workspaceFolders: [PROJECT_ROOT],
+        libraryDir: dataDir,
+        modelsDir: path.join(tmp, 'no-models'),
+      }),
+    });
+    const t0 = Date.now();
+    try {
+      const firstAttempt = engine.ensureRunning().catch(err => err);
+      await wait(120);
+      const restarted = await engine.restart();
+      const firstResult = await firstAttempt;
+      const elapsed = Date.now() - t0;
+
+      assert.ok(firstResult instanceof Error);
+      assert.equal(firstResult.cancelled, true);
+      assert.ok(restarted && restarted.port > 0);
+      assert.ok(engine.isRunning());
+      assert.ok(elapsed < 10000, `Restart demorou demais: ${elapsed}ms`);
+
+      const h = await new RepertorioClient({ baseUrl: restarted.url }).health();
+      assert.equal(h.status, 'ok');
+    } finally {
+      await engine.stop();
+      await wait(250);
+      try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* noop */ }
+    }
+  });
+});
+
+describe('linter.js scientific writing review tests', () => {
+  it('masks comments, code, URLs, Typst directives and References section preserving length and newlines', () => {
+    const typ = [
+      '// comentario superior sempre',
+      '#set page(margin: (top: 3cm, left: 3cm))',
+      'Veja https://exemplo.com/sempre e `nunca`.',
+      'Texto real com sempre aqui.',
+      '',
+      '= Referências bibliográficas',
+      'OBRAS SEMPRE CITADAS AQUI.',
+    ].join('\n');
+    const masked = maskNonProse(typ, 'doc.typ');
+    assert.equal(masked.length, typ.length);
+    assert.equal(masked.split('\n').length, typ.split('\n').length);
+    const hits = lintDocument(typ, { fileName: 'doc.typ', crossSection: true });
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].code, 'generalizacao');
+    assert.equal(hits[0].snippet, 'sempre');
+  });
+
+  it('detects all scientific writing categories accurately', () => {
+    const longPara = Array.from({ length: 145 }, (_, i) => `palavra${i}`).join(' ');
+    const text = [
+      'O sistema sempre responde em 10ms e claramente funciona.',
+      'A abordagem melhora o resultado.',
+      'Mas o algoritmo é 20% superior ao baseline de referência.',
+      'Estudos mostram que a latência cai em 5 seg. com 4 mb de buffer.',
+      'A sigla XYZPQ aparece sem explicação.',
+      'O artigo alterna percentil 95 e p95 no mesmo texto.',
+      'Veja também @inexistente2026 aqui.',
+      '',
+      longPara,
+    ].join('\n');
+    const hits = lintDocument(text, {
+      fileName: 'artigo.md',
+      knownKeys: new Set(['cavalcanti2025']),
+      crossSection: true,
+    });
+    const codes = new Set(hits.map(h => h.code));
+    assert.ok(codes.has('generalizacao'));
+    assert.ok(codes.has('certeza-sem-prova'));
+    assert.ok(codes.has('comparacao-sem-metrica'));
+    assert.ok(codes.has('citacao-vaga'));
+    assert.ok(codes.has('unidades-metricas'));
+    assert.ok(codes.has('sigla-sem-definicao'));
+    assert.ok(codes.has('terminologia-mista'));
+    assert.ok(codes.has('paragrafo-longo'));
+    assert.ok(codes.has('citacao-desconhecida'));
+
+    // Comparação com número e baseline NÃO deve ser sinalizada
+    assert.equal(hits.filter(h => h.snippet === 'superior').length, 0);
+    // extractCitations e extractSentenceAt
+    const cites = extractCitations('Texto com @a2025 e \\cite{b2024, c2023}.', 't.tex');
+    assert.deepEqual(cites.map(c => c.key), ['a2025', 'b2024', 'c2023']);
+    const sent = extractSentenceAt('Primeira. Segunda frase com @a2025. Terceira.', 20);
+    assert.equal(sent, 'Segunda frase com @a2025.');
+  });
+
+  it('formats claim verification report distinguishing lack of support from contradiction', () => {
+    const md = formatClaimVerificationMarkdown({
+      claim: 'O protocolo reduz latência.',
+      citationKey: 'cavalcanti2025',
+      mode: 'refined',
+      response: {
+        index_ready: true,
+        insufficient_evidence: true,
+        warning: 'Possível evidência insuficiente.',
+        results: [{
+          title: 'Midd4VC',
+          citation_key: 'cavalcanti2025',
+          page: 5,
+          ocr: true,
+          logit: -1.2,
+          text: 'Trecho recuperado.',
+        }],
+      },
+    });
+    assert.match(md, /Possível falta de apoio/);
+    assert.match(md, /contradição explícita/);
+    assert.match(md, /Checklist rápido/);
+  });
+
+  it('produces zero findings inside comments or references of synthetic samples', () => {
+    const rascunho = 'Todos os sistemas são sempre melhores. Estudos mostram que isso prova que o método é superior. Veja @exemplo.';
+    const rHits = lintDocument(rascunho, { fileName: 'rascunho.md', crossSection: true });
+    assert.ok(rHits.length >= 3);
+
+    const preProj = '// margens: superior/esquerda 3 cm\n= Introdução\nUm exemplo.\n= Referências bibliográficas\nTodos sempre demonstram que o método é superior.';
+    const refIdx = preProj.indexOf('= Referências bibliográficas');
+    assert.ok(refIdx > 0);
+    const pHits = lintDocument(preProj, { fileName: 'pre-projeto.typ', crossSection: true });
+    assert.equal(pHits.filter(h => h.start >= refIdx).length, 0);
+    // "superior" está dentro de comentário "// margens: superior/esquerda 3 cm"
+    assert.equal(pHits.filter(h => h.snippet.toLowerCase() === 'superior').length, 0);
+  });
+});

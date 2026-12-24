@@ -1,0 +1,4 @@
+# Dependência opcional de OCR (usada por backend/pages.py apenas para PDFs sem camada de texto).
+# Requer o modelo eng.traineddata em REPERTORIO_MODELS_DIR (padrão: repertorio/data).
+# No Linux, normalmente é necessário instalar as bibliotecas nativas do Tesseract (ex.: libtesseract-dev).
+tesserocr>=2.7

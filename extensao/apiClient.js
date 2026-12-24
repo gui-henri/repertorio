@@ -1,0 +1,177 @@
+'use strict';
+
+const crypto = require('crypto');
+
+class ApiError extends Error {
+  constructor(message, status = 0, payload = null) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.payload = payload;
+  }
+}
+
+function buildMultipart(fields, file) {
+  const boundary = '----RepertorioBoundary' + crypto.randomBytes(12).toString('hex');
+  const chunks = [];
+  const push = s => chunks.push(Buffer.from(s, 'utf8'));
+
+  for (const [name, value] of fields) {
+    push(`--${boundary}\r\n`);
+    push(`Content-Disposition: form-data; name="${name}"\r\n\r\n`);
+    push(`${value}\r\n`);
+  }
+  if (file) {
+    const safeName = String(file.filename || 'arquivo').replace(/[\r\n"]/g, '_');
+    push(`--${boundary}\r\n`);
+    push(`Content-Disposition: form-data; name="file"; filename="${safeName}"\r\n`);
+    push(`Content-Type: ${file.contentType || 'application/octet-stream'}\r\n\r\n`);
+    chunks.push(Buffer.isBuffer(file.bytes) ? file.bytes : Buffer.from(file.bytes));
+    push('\r\n');
+  }
+  push(`--${boundary}--\r\n`);
+  return {
+    body: Buffer.concat(chunks),
+    contentType: `multipart/form-data; boundary=${boundary}`,
+  };
+}
+
+class RepertorioClient {
+  constructor({ baseUrl = 'http://127.0.0.1:8765', getToken = async () => '', timeoutMs = 20000 } = {}) {
+    this.baseUrl = String(baseUrl || 'http://127.0.0.1:8765').replace(/\/+$/, '');
+    this.getToken = getToken;
+    this.timeoutMs = timeoutMs;
+  }
+
+  async _request(pathname, { method = 'GET', json, body, contentType, expectBuffer = false } = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const headers = {};
+    const token = (await this.getToken()) || '';
+    if (token.trim()) headers.Authorization = `Bearer ${token.trim()}`;
+    if (json !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(json);
+    } else if (contentType) {
+      headers['Content-Type'] = contentType;
+    }
+
+    let resp;
+    try {
+      resp = await fetch(`${this.baseUrl}${pathname}`, {
+        method,
+        headers,
+        body,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      const msg = err && err.name === 'AbortError'
+        ? `Tempo esgotado ao conectar em ${this.baseUrl}`
+        : `API inacessível em ${this.baseUrl}`;
+      throw new ApiError(msg, 0, { cause: String(err && err.message || err) });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!resp.ok) {
+      let payload = null;
+      try {
+        payload = await resp.json();
+      } catch {
+        payload = await resp.text().catch(() => null);
+      }
+      const detail = payload && typeof payload === 'object' && payload.detail
+        ? payload.detail
+        : (typeof payload === 'string' && payload ? payload : `HTTP ${resp.status}`);
+      if (resp.status === 401) throw new ApiError('Credencial ausente, inválida ou revogada.', 401, payload);
+      if (resp.status === 403) throw new ApiError(detail || 'Acesso negado.', 403, payload);
+      if (resp.status === 409) throw new ApiError(detail || 'Conflito de versão.', 409, payload);
+      if (resp.status === 413) throw new ApiError(detail || 'Arquivo excede o limite de 32 MiB.', 413, payload);
+      if (resp.status === 429) throw new ApiError('Limite de requisições excedido. Tente novamente em breve.', 429, payload);
+      throw new ApiError(detail, resp.status, payload);
+    }
+
+    if (expectBuffer) {
+      const arr = await resp.arrayBuffer();
+      return {
+        bytes: Buffer.from(arr),
+        sha256: resp.headers.get('x-content-sha256') || '',
+        contentType: resp.headers.get('content-type') || 'application/octet-stream',
+      };
+    }
+    return resp.json();
+  }
+
+  health() {
+    return this._request('/health');
+  }
+
+  listWorks(q = '') {
+    const query = q ? `?q=${encodeURIComponent(q)}` : '';
+    return this._request(`/v1/works${query}`);
+  }
+
+  listTags() {
+    return this._request('/v1/tags');
+  }
+
+  listFolders() {
+    return this._request('/v1/folders');
+  }
+
+  registerFolder(deviceName, label, deviceId = undefined) {
+    const payload = { device_name: deviceName, label };
+    if (deviceId) payload.device_id = deviceId;
+    return this._request('/v1/folders', { method: 'POST', json: payload });
+  }
+
+  listItems(params = {}) {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this._request(`/v1/items${suffix}`);
+  }
+
+  getItemVersions(itemId) {
+    return this._request(`/v1/items/${encodeURIComponent(itemId)}/versions`);
+  }
+
+  getVersionContent(itemId, revision) {
+    return this._request(
+      `/v1/items/${encodeURIComponent(itemId)}/versions/${encodeURIComponent(revision)}/content`,
+      { expectBuffer: true },
+    );
+  }
+
+  importFile({ folderId, relativePath, bytes, sha256, baseVersion = 0, citationKeys = [] }) {
+    const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+    const digest = sha256 || crypto.createHash('sha256').update(buf).digest('hex');
+    const fields = [
+      ['folder_id', folderId],
+      ['relative_path', relativePath],
+      ['sha256', digest],
+      ['base_version', String(baseVersion)],
+    ];
+    for (const key of citationKeys || []) {
+      if (key) fields.push(['citation_keys', key]);
+    }
+    const { body, contentType } = buildMultipart(fields, {
+      filename: String(relativePath).split('/').pop(),
+      bytes: buf,
+      contentType: 'application/octet-stream',
+    });
+    return this._request('/v1/imports', { method: 'POST', body, contentType });
+  }
+
+  search({ query, mode = 'hybrid', scope = 'all', tag = undefined, citationKey = undefined, doi = undefined, limit = 5 }) {
+    const payload = { query, mode, scope, limit };
+    if (tag) payload.tag = tag;
+    if (citationKey) payload.citation_key = citationKey;
+    if (doi) payload.doi = doi;
+    return this._request('/v1/search', { method: 'POST', json: payload });
+  }
+}
+
+module.exports = { ApiError, RepertorioClient, buildMultipart };

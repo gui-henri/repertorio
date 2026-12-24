@@ -1,0 +1,80 @@
+import sqlite3
+import tempfile
+import unittest
+from library import Library, checksum
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.lib = Library(temp.name)
+        self.db = self.lib.db
+        self.addCleanup(self.db.close)
+        self.f = self.lib.register('pc','estudos')
+
+    def send(self, text=b'primeiro', base=0, name='notas/a.md'):
+        return self.lib.ingest(self.f, name, text, checksum(text), base)
+
+    def test_retry_and_conflict(self):
+        item, n = self.send()
+        self.assertEqual(self.send(), (item,1))
+        self.assertEqual(self.send(b'segundo',n),(item,2))
+        with self.assertRaisesRegex(ValueError,'Conflito'):
+            self.send(b'antigo',1)
+        self.assertEqual(self.lib.search('primeiro'),[])
+        self.assertEqual(self.lib.search('segundo'),[(item,2,'segundo')])
+        self.assertEqual(self.lib.read_version(item,1),b'primeiro')
+
+    def test_reopen_and_restore(self):
+        item,_ = self.send()
+        self.send(b'novo',1)
+        self.db.close()
+        other = Library(self.lib.root)
+        self.addCleanup(other.db.close)
+        data = other.read_version(item,1)
+        self.assertEqual(other.ingest(self.f,'notas/a.md',data,checksum(data),2),(item,3))
+        self.assertEqual(len(list(other.objects.iterdir())),2)
+        self.assertEqual(other.db.execute('PRAGMA integrity_check').fetchone()[0],'ok')
+        self.assertEqual(other.db.execute('PRAGMA foreign_key_check').fetchall(),[])
+
+    def test_reject(self):
+        for name in ['../a.md','C:/a.md','/a.md','a.exe','a.pdf','a//b.md']:
+            with self.assertRaises(ValueError):
+                self.send(name=name)
+        with self.assertRaises(ValueError):
+            self.lib.ingest(self.f,'a.md',b'x','invalido',0)
+        self.db.execute('UPDATE folder SET enabled=0')
+        self.db.commit()
+        with self.assertRaises(PermissionError):
+            self.send()
+
+    def test_pdf_bib(self):
+        self.send(b'%PDF-1.4 mock',name='a.pdf')
+        self.send(b'@misc{a,title={A}}',name='r.bib')
+        self.assertEqual(self.db.execute("SELECT count(*) FROM extraction WHERE status='pending'").fetchone()[0],2)
+
+    def test_corruption(self):
+        item,_ = self.send()
+        next(self.lib.objects.iterdir()).write_bytes(b'x')
+        with self.assertRaises(OSError):
+            self.lib.read_version(item,1)
+        with self.assertRaises(OSError):
+            self.send()
+
+    def test_metadata(self):
+        item,_ = self.send()
+        self.db.execute("INSERT INTO work(id,citation_key,entry_type,title,bibtex) VALUES('1','ref','misc','A','@misc{ref}')")
+        self.db.execute("INSERT INTO item_work VALUES(?,'1','related','p. 3')",(item,))
+        self.db.execute("INSERT INTO embedding_model VALUES('m','teste','1',2)")
+        self.db.execute("INSERT INTO embedding VALUES(1,'m',2,zeroblob(8))")
+        for sql in ["UPDATE revision SET number=5","DELETE FROM revision",
+                    "INSERT INTO item_tag VALUES('ausente',1)",
+                    "UPDATE embedding SET dimensions=3,vector=zeroblob(12)",
+                    "UPDATE embedding SET vector=zeroblob(2)"]:
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute(sql)
+
+
+if __name__ == '__main__':
+    unittest.main()

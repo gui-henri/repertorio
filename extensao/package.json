@@ -1,0 +1,182 @@
+{
+  "name": "repertorio",
+  "displayName": "Repertório",
+  "publisher": "repertorio-local",
+  "description": "Assistente leve de escrita com motor local embutido da biblioteca Repertório.",
+  "version": "0.6.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:markdown",
+    "onLanguage:typst",
+    "onLanguage:latex"
+  ],
+  "contributes": {
+    "configuration": {
+      "title": "Repertório",
+      "properties": {
+        "repertorio.mode": {
+          "type": "string",
+          "enum": [
+            "local",
+            "remote"
+          ],
+          "default": "local",
+          "description": "Em modo 'local', a extensão inicia e encerra o motor Python automaticamente em segundo plano."
+        },
+        "repertorio.libraryDir": {
+          "type": "string",
+          "default": "",
+          "description": "Pasta da biblioteca no modo local. Se vazia, detecta repertorio/data ou .repertorio no workspace."
+        },
+        "repertorio.modelsDir": {
+          "type": "string",
+          "default": "",
+          "description": "Diretório compartilhado com os modelos (e5/, cross/, eng.traineddata). Se vazio, auto-detecta."
+        },
+        "repertorio.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Caminho do executável Python para o motor local. Se vazio, auto-detecta."
+        },
+        "repertorio.apiUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8765",
+          "description": "URL base da API (usada apenas quando repertorio.mode = 'remote')."
+        },
+        "repertorio.defaultSearchMode": {
+          "type": "string",
+          "enum": [
+            "hybrid",
+            "paragraphs",
+            "refined",
+            "rerank",
+            "semantic",
+            "notes"
+          ],
+          "default": "hybrid",
+          "description": "Modo de busca padrão ao consultar evidências na biblioteca."
+        },
+        "repertorio.searchLimit": {
+          "type": "integer",
+          "default": 5,
+          "minimum": 1,
+          "maximum": 20,
+          "description": "Quantidade máxima de trechos retornados por busca."
+        },
+        "repertorio.syncFolder": {
+          "type": "string",
+          "default": "",
+          "description": "Pasta explicitamente autorizada para sincronização com a biblioteca."
+        },
+        "repertorio.syncEnabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Ativa o monitoramento contínuo da pasta autorizada em workspaces confiáveis."
+        },
+        "repertorio.lintOnType": {
+          "type": "boolean",
+          "default": true,
+          "description": "Revisa automaticamente após pausa na digitação (fora de notas/ e piloto/)."
+        },
+        "repertorio.lintOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Executa revisão completa entre seções ao salvar (fora de notas/ e piloto/)."
+        },
+        "repertorio.autoIndexLibrary": {
+          "type": "boolean",
+          "default": true,
+          "description": "Indexa automaticamente notas/, artigos/ e referencias/ dentro da pasta da biblioteca configurada."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "repertorio.search",
+        "title": "Buscar evidências e notas na biblioteca",
+        "category": "Repertório"
+      },
+      {
+        "command": "repertorio.searchByTag",
+        "title": "Buscar por tag na biblioteca",
+        "category": "Repertório"
+      },
+      {
+        "command": "repertorio.newNote",
+        "title": "Nova nota na biblioteca",
+        "category": "Repertório"
+      },
+      {
+        "command": "repertorio.searchMode",
+        "title": "Alterar modo de busca padrão",
+        "category": "Repertório"
+      },
+      {
+        "command": "repertorio.chooseLibrary",
+        "title": "Escolher pasta da biblioteca",
+        "category": "Repertório"
+      },
+      {
+        "command": "repertorio.importFiles",
+        "title": "Importar PDF, nota ou BibTeX para a biblioteca",
+        "category": "Repertório"
+      },
+      {
+        "command": "repertorio.status",
+        "title": "Verificar status da biblioteca",
+        "category": "Repertório"
+      },
+      {
+        "command": "repertorio.restartEngine",
+        "title": "Reiniciar motor local",
+        "category": "Repertório"
+      },
+      {
+        "command": "repertorio.setToken",
+        "title": "Configurar credencial da API (modo remoto)",
+        "category": "Repertório"
+      },
+      {
+        "command": "repertorio.clearToken",
+        "title": "Remover credencial da API",
+        "category": "Repertório"
+      },
+      {
+        "command": "repertorio.openWeb",
+        "title": "Abrir interface web da biblioteca",
+        "category": "Repertório"
+      },
+      {
+        "command": "repertorio.enableSync",
+        "title": "Autorizar pasta e ativar sincronização",
+        "category": "Repertório"
+      },
+      {
+        "command": "repertorio.disableSync",
+        "title": "Pausar sincronização",
+        "category": "Repertório"
+      },
+      {
+        "command": "repertorio.syncNow",
+        "title": "Sincronizar pasta autorizada agora",
+        "category": "Repertório"
+      },
+      {
+        "command": "repertorio.lint",
+        "title": "Revisar escrita científica",
+        "category": "Repertório"
+      },
+      {
+        "command": "repertorio.verifyClaim",
+        "title": "Conferir afirmação selecionada na biblioteca",
+        "category": "Repertório"
+      }
+    ]
+  }
+}
