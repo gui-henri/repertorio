@@ -1,0 +1,43 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -r backend/requirements.txt
+
+      - name: Run backend tests
+        run: .venv/bin/python -B -X utf8 -m unittest discover -s backend
+
+      - name: Run extension tests
+        env:
+          REPERTORIO_TEST_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: PATH="$PWD/.venv/bin:$PATH" node --test extensao/test_extension.js
+
+      - name: Package VSIX smoke test
+        run: .venv/bin/python -B -X utf8 empacotar.py
