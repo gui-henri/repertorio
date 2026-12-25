@@ -106,6 +106,63 @@ class SecurityAndSyncTests(unittest.TestCase):
             self.assertEqual(client.get('/v1/items', headers=hdr_a).status_code, 401)
             self.assertEqual(client.get('/v1/items', headers=hdr_b).status_code, 200)
 
+    def test_reconcile_and_lifecycle_auth_isolation(self):
+        auth = AuthStore(self.data_dir)
+        tok_a = auth.issue_token('dev-a')
+        tok_b = auth.issue_token('dev-b')
+        hdr_a = {'Authorization': f"Bearer {tok_a['token']}"}
+        hdr_b = {'Authorization': f"Bearer {tok_b['token']}"}
+
+        app = create_app(data_dir=self.data_dir, encoder=FakeEncoder(), auto_worker=False, require_auth=True)
+        with TestClient(app) as client:
+            folder_a = client.post(
+                '/v1/folders', json={'device_name': 'dev-a', 'label': 'pasta-a'}, headers=hdr_a
+            ).json()['folder_id']
+            note = b'# Nota privada\nTexto protegido.\n'
+            imp = client.post(
+                '/v1/imports',
+                data={'folder_id': folder_a, 'relative_path': 'notas/priv.md',
+                      'sha256': checksum(note), 'base_version': '0'},
+                files={'file': ('priv.md', note, 'text/markdown')},
+                headers=hdr_a,
+            )
+            self.assertEqual(imp.status_code, 201)
+            item_id = imp.json()['item_id']
+
+            # Sem token -> 401
+            self.assertEqual(client.post(f'/v1/items/{item_id}/move', json={'relative_path': 'notas/x.md'}).status_code, 401)
+            self.assertEqual(client.post(f'/v1/items/{item_id}/archive').status_code, 401)
+            self.assertEqual(client.post(f'/v1/items/{item_id}/restore').status_code, 401)
+            self.assertEqual(client.post(f'/v1/folders/{folder_a}/reconcile', json={'files': []}).status_code, 401)
+
+            # Dispositivo B -> 403
+            self.assertEqual(
+                client.post(f'/v1/items/{item_id}/move', json={'relative_path': 'notas/x.md'}, headers=hdr_b).status_code,
+                403,
+            )
+            self.assertEqual(client.post(f'/v1/items/{item_id}/archive', headers=hdr_b).status_code, 403)
+            self.assertEqual(client.post(f'/v1/items/{item_id}/restore', headers=hdr_b).status_code, 403)
+            self.assertEqual(
+                client.post(f'/v1/folders/{folder_a}/reconcile', json={'files': []}, headers=hdr_b).status_code,
+                403,
+            )
+
+            # Dispositivo A -> 200
+            self.assertEqual(
+                client.post(f'/v1/items/{item_id}/move', json={'relative_path': 'notas/movida.md'}, headers=hdr_a).status_code,
+                200,
+            )
+            self.assertEqual(client.post(f'/v1/items/{item_id}/archive', headers=hdr_a).status_code, 200)
+            self.assertEqual(client.post(f'/v1/items/{item_id}/restore', headers=hdr_a).status_code, 200)
+            self.assertEqual(
+                client.post(
+                    f'/v1/folders/{folder_a}/reconcile',
+                    json={'files': [{'relative_path': 'notas/movida.md', 'sha256': checksum(note)}]},
+                    headers=hdr_a,
+                ).status_code,
+                200,
+            )
+
     def test_rate_limit_and_server_tls_guard(self):
         app = create_app(
             data_dir=self.data_dir, encoder=FakeEncoder(), auto_worker=False,

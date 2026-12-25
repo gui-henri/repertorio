@@ -19,7 +19,7 @@ const {
 } = require('./core');
 const { extractCitations, extractSentenceAt, lintDocument } = require('./linter');
 const { LocalEngine, resolvePaths } = require('./localServer');
-const { syncFolder, validateWatchDir } = require('./sync');
+const { isInsideOrEqual, loadState, syncFolder, validateWatchDir } = require('./sync');
 
 const TOKEN_SECRET_KEY = 'repertorio.apiToken';
 const EVIDENCE_SCHEME = 'repertorio-evidence';
@@ -187,12 +187,14 @@ function activate(ctx) {
           models.cross ? 'Cross-Encoder' : 'sem Cross-Encoder',
         ].join(', ');
         const tag = mode === 'local' ? 'local' : 'remoto';
+        const archivedCount = h.archived_items || 0;
+        const archivedSuffix = archivedCount > 0 ? ` · ${archivedCount} arquivado(s)` : '';
         statusBar.text = `$(book) Repertório (${h.items})`;
-        statusBar.tooltip = `Modo ${tag} · ${h.items} itens · ${h.works} obras · ${h.pending_extractions || 0} pendentes · ${h.failed_extractions || 0} erros · ${modelInfo}`;
+        statusBar.tooltip = `Modo ${tag} · ${h.items} itens · ${h.works} obras${archivedSuffix} · ${h.pending_extractions || 0} pendentes · ${h.failed_extractions || 0} erros · ${modelInfo}`;
         if (!silent) {
           const where = info.dataDir ? ` em ${info.dataDir}` : ` (${info.url})`;
           ui.showInformationMessage(
-            `Repertório (${tag}${where}): ${h.items} itens, ${h.works} obras, ${h.pending_extractions || 0} pendentes, ${h.failed_extractions || 0} erros. Modelos: ${modelInfo}.`,
+            `Repertório (${tag}${where}): ${h.items} itens, ${h.works} obras${archivedSuffix}, ${h.pending_extractions || 0} pendentes, ${h.failed_extractions || 0} erros. Modelos: ${modelInfo}.`,
           );
         }
       } else {
@@ -265,9 +267,11 @@ function activate(ctx) {
       ].join(', ');
       const tag = state.mode === 'local' ? 'Local' : 'Remoto';
       const where = state.info.dataDir || state.info.url;
+      const archivedCount = h.archived_items || 0;
+      const archivedSuffix = archivedCount > 0 ? ` · ${archivedCount} arquivado(s)` : '';
       statusBar.text = `$(book) Repertório (${h.items})`;
-      statusBar.tooltip = `Modo ${tag} · ${h.items} itens · ${h.works} obras · ${h.pending_extractions || 0} pendentes · ${h.failed_extractions || 0} erros · ${modelInfo}`;
-      placeholder = `${tag}: ${h.items} itens · ${h.works} obras · ${h.pending_extractions || 0} pendentes · ${h.failed_extractions || 0} erros`;
+      statusBar.tooltip = `Modo ${tag} · ${h.items} itens · ${h.works} obras${archivedSuffix} · ${h.pending_extractions || 0} pendentes · ${h.failed_extractions || 0} erros · ${modelInfo}`;
+      placeholder = `${tag}: ${h.items} itens · ${h.works} obras${archivedSuffix} · ${h.pending_extractions || 0} pendentes · ${h.failed_extractions || 0} erros`;
       items.push({
         label: `$(check) Conectado (${tag})`,
         description: `${h.items} itens · ${h.works} obras`,
@@ -278,6 +282,13 @@ function activate(ctx) {
       items.push({ label: '$(search) Buscar evidências e notas na biblioteca', action: 'repertorio.search' });
       items.push({ label: '$(tag) Buscar por tag na biblioteca', action: 'repertorio.searchByTag' });
       items.push({ label: '$(add) Importar PDF, nota ou BibTeX', action: 'repertorio.importFiles' });
+      if (archivedCount > 0) {
+        items.push({
+          label: '$(history) Restaurar item arquivado',
+          description: `${archivedCount}`,
+          action: 'repertorio.restoreArchived',
+        });
+      }
       items.push({ label: '$(folder-opened) Escolher outra pasta da biblioteca', action: 'repertorio.chooseLibrary' });
       if (getConfig().libraryDir) {
         items.push({
@@ -527,19 +538,35 @@ function activate(ctx) {
     try {
       const { client: c } = await ensureApiReady();
       const autoStateFile = path.join(p.dataDir, 'auto-sync-state.json');
-      const { report } = await syncFolder(p.libraryRoot, c, autoStateFile, {
+      const { report, status, reconciliation } = await syncFolder(p.libraryRoot, c, autoStateFile, {
         deviceName: 'local',
         label: 'biblioteca-local',
         requireStability: false,
         includeDirs: ['notas', 'artigos', 'referencias'],
         forbiddenAncestors: forbiddenRoots(),
       });
-      const sent = Object.values(report).filter(r => r.status === 'enviado').length;
-      if (sent > 0) {
+      if (status === 'pasta_indisponivel' || (reconciliation && reconciliation.mass_archive_blocked)) {
+        const reason = (reconciliation && reconciliation.block_reason) || 'indisponivel';
+        output.appendLine(`[auto-sync] arquivamento bloqueado (${reason}).`);
+        if (!silent) {
+          ui.showWarningMessage(`Auto-sync: arquivamento em massa bloqueado (${reason}).`);
+        }
+      }
+      if (reconciliation && reconciliation.ambiguous && reconciliation.ambiguous.length) {
+        output.appendLine(`[auto-sync] ${reconciliation.ambiguous.length} cópia(s) ambígua(s) não unida(s).`);
+      }
+      const values = Object.values(report);
+      const sent = values.filter(r => r.status === 'enviado').length;
+      const moved = values.filter(r => r.status === 'movido').length;
+      const restored = values.filter(r => r.status === 'restaurado').length;
+      const archived = values.filter(r => r.status === 'arquivado').length;
+      if (sent + moved + restored + archived > 0) {
         worksCache = { at: 0, byKey: new Map(), list: [] };
         await updateStatusBar({ silent: true });
         if (!silent) {
-          ui.showInformationMessage(`${sent} arquivo(s) atualizado(s) na biblioteca.`);
+          ui.showInformationMessage(
+            `Biblioteca: ${sent} enviado(s), ${moved} movido(s), ${restored} restaurado(s), ${archived} arquivado(s).`,
+          );
         }
       }
     } catch (err) {
@@ -564,6 +591,7 @@ function activate(ctx) {
     };
     libWatcher.onDidCreate(schedule);
     libWatcher.onDidChange(schedule);
+    libWatcher.onDidDelete(schedule);
     sub(libWatcher);
     runLibraryAutoSync({ silent: true });
   }
@@ -814,7 +842,7 @@ function activate(ctx) {
     syncRunning = true;
     try {
       const { client: c } = await ensureApiReady();
-      const { report, current } = await syncFolder(cfg.syncFolder, c, syncStateFile, {
+      const { report, current, status, reconciliation } = await syncFolder(cfg.syncFolder, c, syncStateFile, {
         deviceName: os.hostname() || 'vscode-local',
         label: path.basename(cfg.syncFolder) || 'pasta-autorizada',
         requireStability,
@@ -822,15 +850,41 @@ function activate(ctx) {
         forbiddenAncestors: forbiddenRoots(),
       });
       syncPrev = current;
-      const sent = Object.values(report).filter(r => r.status === 'enviado').length;
-      const conflicts = Object.values(report).filter(r => r.status === 'conflito').length;
-      const errors = Object.values(report).filter(r => r.status === 'erro').length;
-      if (!silent || sent || conflicts || errors) {
+      if (status === 'pasta_indisponivel') {
+        const reason = (reconciliation && reconciliation.block_reason) || 'indisponivel';
+        output.appendLine(`[sync] pasta indisponível (${reason}); nenhum item foi arquivado.`);
+        if (!silent) {
+          ui.showWarningMessage(`Pasta de sincronização indisponível (${reason}). Nenhum item foi arquivado.`);
+        }
+        return;
+      }
+      if (reconciliation && reconciliation.mass_archive_blocked) {
+        const reason = reconciliation.block_reason || 'protecao';
+        output.appendLine(`[sync] arquivamento em massa bloqueado (${reason}).`);
+        if (!silent) {
+          ui.showWarningMessage(`Arquivamento em massa bloqueado por segurança (${reason}).`);
+        }
+      }
+      if (reconciliation && reconciliation.ambiguous && reconciliation.ambiguous.length) {
+        output.appendLine(`[sync] ${reconciliation.ambiguous.length} cópia(s) ambígua(s) não unida(s).`);
+      }
+      const values = Object.values(report);
+      const sent = values.filter(r => r.status === 'enviado').length;
+      const moved = values.filter(r => r.status === 'movido').length;
+      const restored = values.filter(r => r.status === 'restaurado').length;
+      const archived = values.filter(r => r.status === 'arquivado').length;
+      const conflicts = values.filter(r => r.status === 'conflito').length;
+      const errors = values.filter(r => r.status === 'erro').length;
+      const changed = sent + moved + restored + archived;
+      if (!silent || changed || conflicts || errors) {
         ui.showInformationMessage(
-          `Sincronização: ${sent} enviado(s), ${conflicts} conflito(s), ${errors} erro(s).`,
+          `Sincronização: ${sent} enviado(s), ${moved} movido(s), ${restored} restaurado(s), ${archived} arquivado(s), ${conflicts} conflito(s), ${errors} erro(s).`,
         );
       }
-      if (sent) await updateStatusBar({ silent: true });
+      if (changed) {
+        worksCache = { at: 0, byKey: new Map(), list: [] };
+        await updateStatusBar({ silent: true });
+      }
     } catch (err) {
       if (!silent) ui.showErrorMessage(`Sincronização falhou: ${err && err.message || err}`);
     } finally {
@@ -851,6 +905,7 @@ function activate(ctx) {
       };
       syncWatcher.onDidCreate(schedule);
       syncWatcher.onDidChange(schedule);
+      syncWatcher.onDidDelete(schedule);
       sub(syncWatcher);
     } catch (err) {
       ui.showErrorMessage(`Pasta de sincronização recusada: ${err && err.message || err}`);
@@ -892,6 +947,74 @@ function activate(ctx) {
   });
 
   cmd('syncNow', () => runSync({ requireStability: false, silent: false }));
+
+  cmd('restoreArchived', async () => {
+    try {
+      const { client: c } = await ensureApiReady();
+      const data = await c.listItems({ archived_only: true, limit: 200 });
+      const archived = data.items || [];
+      if (!archived.length) {
+        await ui.showQuickPick(
+          [{ label: '$(info) Nenhum item arquivado no acervo.' }],
+          { title: 'Repertório · Itens arquivados' },
+        );
+        return;
+      }
+      const picked = await ui.showQuickPick(
+        archived.map(item => ({
+          label: `$(history) ${item.title || item.relative_path || item.item_id}`,
+          description: `${item.kind} · v${item.current_version}`,
+          detail: item.relative_path || item.item_id,
+          item,
+        })),
+        {
+          title: 'Repertório · Restaurar item arquivado',
+          placeHolder: 'Escolha um item para restaurar na busca e no acervo',
+          matchOnDescription: true,
+          matchOnDetail: true,
+        },
+      );
+      if (!picked) return;
+      const restored = await c.restoreItem(picked.item.item_id);
+      let wroteFile = false;
+      const cfg = getConfig();
+      if (cfg.mode === 'local' && restored.folder_id && restored.relative_path) {
+        const libPaths = currentLibraryPaths();
+        const candidates = [];
+        if (libPaths.libraryRoot && libPaths.dataDir) {
+          candidates.push({
+            root: libPaths.libraryRoot,
+            state: loadState(path.join(libPaths.dataDir, 'auto-sync-state.json')),
+          });
+        }
+        if (cfg.syncFolder) {
+          candidates.push({
+            root: cfg.syncFolder,
+            state: loadState(syncStateFile),
+          });
+        }
+        const match = candidates.find(
+          cand => cand.state && cand.state.folder_id === restored.folder_id && fs.existsSync(cand.root),
+        );
+        if (match) {
+          const resolvedRoot = path.resolve(match.root);
+          const dest = path.resolve(resolvedRoot, ...restored.relative_path.split('/'));
+          if (isInsideOrEqual(resolvedRoot, dest) && !fs.existsSync(dest)) {
+            const content = await c.getVersionContent(restored.item_id, restored.current_version);
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            fs.writeFileSync(dest, content.bytes);
+            wroteFile = true;
+          }
+        }
+      }
+      worksCache = { at: 0, byKey: new Map(), list: [] };
+      await updateStatusBar({ silent: true });
+      const suffix = wroteFile ? ' Arquivo recriado na biblioteca local.' : '';
+      ui.showInformationMessage(`Item restaurado: ${restored.title || restored.relative_path}.${suffix}`);
+    } catch (err) {
+      ui.showErrorMessage(`Falha ao restaurar item arquivado: ${err && err.message || err}`);
+    }
+  });
 
   // Revisão de escrita científica (Fase 7) + conferência de afirmação sob demanda
   const diag = v.languages.createDiagnosticCollection('repertorio');

@@ -24,6 +24,6 @@ O VSIX inclui o backend local. Python, dependências, modelos ONNX e OCR são ex
 
 ## Dados e escopo
 
-Mantenha a biblioteca fora do clone. A pasta escolhida em `repertorio.libraryDir` contém `notas/`, `artigos/`, `referencias/` e `.repertorio/`. O Git não faz backup do acervo. Versões removidas da pasta ainda podem aparecer na busca.
+Mantenha a biblioteca fora do clone. A pasta escolhida em `repertorio.libraryDir` contém `notas/`, `artigos/`, `referencias/` e `.repertorio/`. O Git não faz backup do acervo. Arquivos movidos ou renomeados (correspondência única por conteúdo) preservam identidade, revisões e vínculos; arquivos removidos são arquivados sem apagar o histórico, ficam ocultos da busca por padrão e podem ser restaurados.
 
 O diretório `prototipos/` contém clientes auxiliares usados em testes. O carregador histórico `backend/seed.py` e as avaliações originais dependem do acervo piloto externo. Não execute o carregador para atualizar a biblioteca. Os arquivos JSON de avaliação contêm classificações, sem os documentos originais.

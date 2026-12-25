@@ -7,7 +7,7 @@ import threading
 
 from catalog import associate_item, import_bytes
 from config import bootstrap_paths, get_settings
-from library import Library, VersionConflictError, validate_path
+from library import KIND_BY_EXT, Library, VersionConflictError, validate_path
 from semantic import MODEL_ID, Encoder, Search
 from worker import IndexingWorker
 
@@ -101,9 +101,12 @@ class LibraryService:
             LEFT JOIN sync_file s ON s.item_id=i.id
             LEFT JOIN item_work a ON a.item_id=i.id AND a.relation='identifies'
             LEFT JOIN work w ON w.id=a.work_id
-            WHERE i.kind IN ('document','note') ORDER BY r.item_id""").fetchall())
+            WHERE i.kind IN ('document','note') AND i.archived_at IS NULL ORDER BY r.item_id""").fetchall())
         tags_sig = tuple(db.execute(
-            'SELECT item_id, tag_id FROM item_tag ORDER BY item_id, tag_id'
+            """SELECT it.item_id, it.tag_id FROM item_tag it
+            JOIN item i ON i.id=it.item_id
+            WHERE i.archived_at IS NULL
+            ORDER BY it.item_id, it.tag_id"""
         ).fetchall())
         emb_count = db.execute(
             'SELECT count(*) FROM embedding WHERE model_id=?', (MODEL_ID,)
@@ -129,11 +132,13 @@ class LibraryService:
             mapping[item_id].append(name)
         return mapping
 
-    def list_tags(self):
+    def list_tags(self, include_archived=False):
         with self._open() as lib:
             rows = lib.db.execute("""SELECT t.name, count(DISTINCT it.item_id)
                 FROM tag t JOIN item_tag it ON it.tag_id=t.id
-                GROUP BY t.id ORDER BY t.name""").fetchall()
+                JOIN item i ON i.id=it.item_id
+                WHERE (? OR i.archived_at IS NULL)
+                GROUP BY t.id ORDER BY t.name""", (1 if include_archived else 0,)).fetchall()
             return {'total': len(rows), 'tags': [{'name': n, 'count': c} for n, c in rows]}
 
     def _keys_for_items(self, db, item_ids):
@@ -159,18 +164,22 @@ class LibraryService:
         with self._open() as lib:
             db = lib.db
             version = db.execute('PRAGMA user_version').fetchone()[0]
-            items = db.execute('SELECT count(*) FROM item').fetchone()[0]
+            items = db.execute('SELECT count(*) FROM item WHERE archived_at IS NULL').fetchone()[0]
+            archived_items = db.execute('SELECT count(*) FROM item WHERE archived_at IS NOT NULL').fetchone()[0]
             works = db.execute('SELECT count(*) FROM work').fetchone()[0]
             pending = db.execute("""SELECT count(*) FROM extraction x
                 JOIN current_revision r ON r.id=x.revision_id
-                WHERE x.status IN ('pending','working')""").fetchone()[0]
+                JOIN item i ON i.id=r.item_id
+                WHERE i.archived_at IS NULL AND x.status IN ('pending','working')""").fetchone()[0]
             failed = db.execute("""SELECT count(*) FROM extraction x
                 JOIN current_revision r ON r.id=x.revision_id
-                WHERE x.status='error'""").fetchone()[0]
+                JOIN item i ON i.id=r.item_id
+                WHERE i.archived_at IS NULL AND x.status='error'""").fetchone()[0]
             return {
                 'status': 'ok',
                 'schema_version': version,
                 'items': items,
+                'archived_items': archived_items,
                 'works': works,
                 'pending_extractions': pending,
                 'failed_extractions': failed,
@@ -197,6 +206,17 @@ class LibraryService:
         with self._open() as lib:
             row = lib.db.execute(
                 'SELECT device_id FROM folder WHERE id=? AND enabled=1', (folder_id,)
+            ).fetchone()
+            return row[0] if row else None
+
+    def get_item_folder_owner(self, item_id):
+        with self._open() as lib:
+            row = lib.db.execute(
+                """SELECT f.device_id FROM item i
+                LEFT JOIN sync_file s ON s.item_id=i.id
+                LEFT JOIN folder f ON f.id=s.folder_id AND f.enabled=1
+                WHERE i.id=?""",
+                (item_id,),
             ).fetchone()
             return row[0] if row else None
 
@@ -243,7 +263,13 @@ class LibraryService:
             db = lib.db
             before = db.execute("""SELECT r.item_id, r.number, r.digest
                 FROM sync_file s JOIN current_revision r ON r.item_id=s.item_id
-                WHERE s.folder_id=? AND s.path_key=?""", (folder_id, path_key)).fetchone()
+                WHERE s.folder_id=? AND s.path_key=? AND s.active=1""", (folder_id, path_key)).fetchone()
+            archived_before = None if before else db.execute("""SELECT r.item_id, r.number, r.digest
+                FROM sync_file s JOIN item i ON i.id=s.item_id
+                JOIN current_revision r ON r.item_id=s.item_id
+                WHERE s.folder_id=? AND s.path_key=? AND s.active=0
+                  AND i.archived_at IS NOT NULL AND r.digest=?""",
+                (folder_id, path_key, expected)).fetchall()
             try:
                 item_id, revision = import_bytes(
                     lib, folder_id, relative_path, payload, expected, base=base_version, keys=keys
@@ -259,7 +285,12 @@ class LibraryService:
                     raise ConflictError(str(exc)) from exc
                 raise
 
-            created = not (before and before[0] == item_id and before[1] == revision and before[2] == expected)
+            already_same = bool(before and before[0] == item_id and before[1] == revision and before[2] == expected)
+            restored_same = bool(
+                archived_before and len(archived_before) == 1
+                and archived_before[0][0] == item_id and archived_before[0][1] == revision
+            )
+            created = not (already_same or restored_same)
             row = db.execute("""SELECT i.kind, i.title, s.folder_id, s.relative_path,
                 r.id, r.digest, o.byte_count, coalesce(x.status, 'pending')
                 FROM item i JOIN sync_file s ON s.item_id=i.id
@@ -292,6 +323,8 @@ class LibraryService:
                 'indexed': indexed,
                 'citation_keys': item_keys,
                 'tags': item_tags,
+                'archived': False,
+                'archived_at': None,
             }
             worker_running = self.worker.status()['running']
             should_enqueue = worker_running and (
@@ -304,7 +337,7 @@ class LibraryService:
         return result
 
     def _item_summary(self, db, item_id):
-        row = db.execute("""SELECT i.id, i.kind, i.title, i.created_at,
+        row = db.execute("""SELECT i.id, i.kind, i.title, i.created_at, i.archived_at,
             s.folder_id, s.relative_path, s.last_sync,
             r.id, r.number, r.digest, o.byte_count, coalesce(x.status, 'pending')
             FROM item i JOIN current_revision r ON r.item_id=i.id
@@ -320,33 +353,37 @@ class LibraryService:
             indexed = db.execute(
                 """SELECT 1 FROM embedding e JOIN chunk c ON c.id=e.chunk_id
                 WHERE c.revision_id=? AND e.model_id=? LIMIT 1""",
-                (row[7], MODEL_ID),
+                (row[8], MODEL_ID),
             ).fetchone() is not None
         else:
-            indexed = row[11] == 'ready'
+            indexed = row[12] == 'ready'
         return {
             'item_id': row[0],
             'kind': row[1],
             'title': row[2],
-            'folder_id': row[4],
-            'relative_path': row[5],
-            'current_version': row[8],
-            'sha256': row[9],
-            'byte_count': row[10],
-            'extraction_status': row[11],
+            'folder_id': row[5],
+            'relative_path': row[6],
+            'current_version': row[9],
+            'sha256': row[10],
+            'byte_count': row[11],
+            'extraction_status': row[12],
             'indexed': indexed,
             'citation_keys': item_keys,
             'tags': item_tags,
+            'archived': row[4] is not None,
+            'archived_at': row[4],
             'created_at': row[3],
-            'last_sync': row[6],
+            'last_sync': row[7],
         }
 
     def list_works(self, q=None):
         query_text = (q or '').strip().casefold()
         with self._open() as lib:
             rows = lib.db.execute("""SELECT w.id, w.citation_key, w.entry_type, w.title,
-                w.year, w.doi, w.metadata, count(DISTINCT a.item_id)
-                FROM work w LEFT JOIN item_work a ON a.work_id=w.id
+                w.year, w.doi, w.metadata, count(DISTINCT i.id)
+                FROM work w
+                LEFT JOIN item_work a ON a.work_id=w.id
+                LEFT JOIN item i ON i.id=a.item_id AND i.archived_at IS NULL
                 GROUP BY w.id ORDER BY w.citation_key""").fetchall()
             works = []
             for work_id, cite_key, entry_type, title, year, doi, raw_meta, items_count in rows:
@@ -397,16 +434,328 @@ class LibraryService:
                 associate_item(db, item_id, key, remove=True)
             return self._item_summary(db, item_id)
 
+    def _should_enqueue_item(self, db, item_id):
+        if not self.worker.status()['running']:
+            return None
+        row = db.execute("""SELECT i.kind, r.id, coalesce(x.status, 'pending')
+            FROM item i JOIN current_revision r ON r.item_id=i.id
+            LEFT JOIN extraction x ON x.revision_id=r.id
+            WHERE i.id=? AND i.archived_at IS NULL""", (item_id,)).fetchone()
+        if not row:
+            return None
+        kind, rev_id, ext_status = row
+        if kind == 'document' and ext_status == 'pending':
+            return rev_id
+        if kind == 'note' and self._can_embed():
+            has_emb = db.execute(
+                """SELECT 1 FROM embedding e JOIN chunk c ON c.id=e.chunk_id
+                WHERE c.revision_id=? AND e.model_id=? LIMIT 1""",
+                (rev_id, MODEL_ID),
+            ).fetchone() is not None
+            if not has_emb:
+                return rev_id
+        return None
+
+    def move_item(self, item_id, relative_path, expected_sha256=None, folder_id=None):
+        expected = (expected_sha256 or '').strip().lower() or None
+        with self._open() as lib:
+            try:
+                lib.move_item(item_id, relative_path, folder_id=folder_id, expected_digest=expected)
+            except KeyError as exc:
+                raise NotFoundError('Item não encontrado') from exc
+            except sqlite3.IntegrityError as exc:
+                raise ConflictError(str(exc)) from exc
+            except ValueError as exc:
+                msg = str(exc)
+                if 'arquivado' in msg or 'Digest divergente' in msg:
+                    raise ConflictError(msg) from exc
+                raise
+            return self._item_summary(lib.db, item_id)
+
+    def archive_item(self, item_id, folder_id=None):
+        with self._open() as lib:
+            try:
+                changed = lib.archive_item(item_id, folder_id=folder_id)
+            except KeyError as exc:
+                raise NotFoundError('Item não encontrado') from exc
+            summary = self._item_summary(lib.db, item_id)
+            summary['changed'] = changed
+            return summary
+
+    def restore_item(self, item_id, relative_path=None, folder_id=None):
+        with self._open() as lib:
+            try:
+                was_archived = lib.restore_item(item_id, relative_path=relative_path, folder_id=folder_id)
+            except KeyError as exc:
+                raise NotFoundError('Item não encontrado') from exc
+            except sqlite3.IntegrityError as exc:
+                raise ConflictError(str(exc)) from exc
+            summary = self._item_summary(lib.db, item_id)
+            summary['restored'] = was_archived
+            rev_id_to_enqueue = self._should_enqueue_item(lib.db, item_id)
+        if rev_id_to_enqueue is not None:
+            self.worker.enqueue(rev_id_to_enqueue)
+        return summary
+
+    def reconcile_folder(self, folder_id, files, root_available=True, allow_mass_archive=False):
+        if not folder_id or not folder_id.strip():
+            raise ValueError('Identificador da pasta é obrigatório')
+        present_by_key = {}
+        if root_available:
+            for entry in files or ():
+                rel = entry['relative_path'] if isinstance(entry, dict) else entry.relative_path
+                raw_sha = entry['sha256'] if isinstance(entry, dict) else entry.sha256
+                key = validate_path(rel)
+                kind = KIND_BY_EXT.get(Path(key).suffix)
+                if not kind:
+                    raise ValueError(f'Tipo de arquivo inválido: {rel}')
+                sha = (raw_sha or '').strip().lower()
+                if len(sha) != 64 or any(c not in '0123456789abcdef' for c in sha):
+                    raise ValueError(f'SHA-256 inválido para {rel}')
+                if key in present_by_key:
+                    raise ValueError(f'Caminho duplicado na reconciliação: {rel}')
+                present_by_key[key] = (rel, sha, kind)
+
+        moved = []
+        restored = []
+        archived = []
+        ambiguous = []
+        mass_archive_blocked = False
+        block_reason = None
+        enqueue_ids = []
+
+        def _update_title_on_move(db, item_id, kind, old_rel, new_rel):
+            old_stem = Path(old_rel).stem
+            row = db.execute('SELECT title FROM item WHERE id=?', (item_id,)).fetchone()
+            if row and row[0] == old_stem:
+                has_id_work = (
+                    kind == 'document' and db.execute(
+                        "SELECT 1 FROM item_work WHERE item_id=? AND relation='identifies'",
+                        (item_id,),
+                    ).fetchone() is not None
+                )
+                if not has_id_work:
+                    db.execute('UPDATE item SET title=? WHERE id=?', (Path(new_rel).stem, item_id))
+
+        with self._open() as lib:
+            db = lib.db
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                if not db.execute('SELECT 1 FROM folder WHERE id=? AND enabled=1', (folder_id,)).fetchone():
+                    raise PermissionError('Pasta desconhecida ou desativada')
+
+                if not root_available:
+                    return {
+                        'folder_id': folder_id,
+                        'moved': [],
+                        'restored': [],
+                        'archived': [],
+                        'ambiguous': [],
+                        'mass_archive_blocked': True,
+                        'block_reason': 'folder_unavailable',
+                    }
+
+                active_items = db.execute("""SELECT s.item_id, s.relative_path, s.path_key, i.kind,
+                    r.number, r.digest
+                    FROM sync_file s
+                    JOIN item i ON i.id=s.item_id
+                    JOIN current_revision r ON r.item_id=s.item_id
+                    WHERE s.folder_id=? AND s.active=1 AND i.archived_at IS NULL""",
+                    (folder_id,)).fetchall()
+                archived_items = db.execute("""SELECT s.item_id, s.relative_path, s.path_key, i.kind,
+                    r.number, r.digest
+                    FROM sync_file s
+                    JOIN item i ON i.id=s.item_id
+                    JOIN current_revision r ON r.item_id=s.item_id
+                    WHERE s.folder_id=? AND s.active=0 AND i.archived_at IS NOT NULL""",
+                    (folder_id,)).fetchall()
+
+                matched_active_ids = set()
+                matched_present_keys = set()
+                restored_ids = set()
+
+                # 1) Correspondência pelo mesmo path_key (incluindo renomeação só de maiúsculas/minúsculas).
+                for item_id, old_rel, path_key, kind, rev, digest in active_items:
+                    if path_key in present_by_key:
+                        matched_active_ids.add(item_id)
+                        matched_present_keys.add(path_key)
+                        new_rel, _new_sha, new_kind = present_by_key[path_key]
+                        if new_rel != old_rel and new_kind == kind:
+                            db.execute(
+                                'UPDATE sync_file SET relative_path=?, last_sync=CURRENT_TIMESTAMP WHERE item_id=?',
+                                (new_rel, item_id),
+                            )
+                            _update_title_on_move(db, item_id, kind, old_rel, new_rel)
+                            moved.append({
+                                'item_id': item_id,
+                                'old_relative_path': old_rel,
+                                'relative_path': new_rel,
+                                'revision': rev,
+                                'sha256': digest,
+                            })
+
+                # 2) Mover/renomear estritamente 1-para-1 entre ativos ausentes e novos caminhos por (kind, sha256).
+                missing_by_sig = {}
+                for item in active_items:
+                    if item[0] not in matched_active_ids:
+                        missing_by_sig.setdefault((item[3], item[5]), []).append(item)
+
+                new_by_sig = {}
+                for key, val in present_by_key.items():
+                    if key not in matched_present_keys:
+                        new_by_sig.setdefault((val[2], val[1]), []).append((key, val))
+
+                for sig, m_list in missing_by_sig.items():
+                    n_list = new_by_sig.get(sig, [])
+                    if len(m_list) == 1 and len(n_list) == 1:
+                        item_id, old_rel, _old_key, kind, rev, digest = m_list[0]
+                        new_key, (new_rel, _new_sha, _new_kind) = n_list[0]
+                        db.execute(
+                            '''UPDATE sync_file SET relative_path=?, path_key=?, last_sync=CURRENT_TIMESTAMP
+                            WHERE item_id=?''',
+                            (new_rel, new_key, item_id),
+                        )
+                        _update_title_on_move(db, item_id, kind, old_rel, new_rel)
+                        matched_active_ids.add(item_id)
+                        matched_present_keys.add(new_key)
+                        moved.append({
+                            'item_id': item_id,
+                            'old_relative_path': old_rel,
+                            'relative_path': new_rel,
+                            'revision': rev,
+                            'sha256': digest,
+                        })
+                    elif len(n_list) > 0:
+                        ambiguous.append({
+                            'kind': sig[0],
+                            'sha256': sig[1],
+                            'missing_paths': [m[1] for m in m_list],
+                            'candidate_paths': [val[0] for _, val in n_list],
+                        })
+
+                # 3) Restauração automática de itens arquivados.
+                # 3a) Mesmo caminho normalizado + mesmo tipo e conteúdo (correspondência única entre arquivados).
+                arch_by_path_sig = {}
+                for arch in archived_items:
+                    arch_by_path_sig.setdefault((arch[2], arch[3], arch[5]), []).append(arch)
+
+                for new_key, (new_rel, new_sha, new_kind) in list(present_by_key.items()):
+                    if new_key in matched_present_keys:
+                        continue
+                    matches = arch_by_path_sig.get((new_key, new_kind, new_sha), [])
+                    if len(matches) == 1:
+                        arch_id, old_rel, _old_key, _kind, rev, digest = matches[0]
+                        if arch_id in restored_ids:
+                            continue
+                        db.execute(
+                            '''UPDATE sync_file SET relative_path=?, path_key=?, last_sync=CURRENT_TIMESTAMP
+                            WHERE item_id=?''',
+                            (new_rel, new_key, arch_id),
+                        )
+                        db.execute('UPDATE item SET archived_at=NULL WHERE id=?', (arch_id,))
+                        restored_ids.add(arch_id)
+                        matched_present_keys.add(new_key)
+                        restored.append({
+                            'item_id': arch_id,
+                            'old_relative_path': old_rel,
+                            'relative_path': new_rel,
+                            'revision': rev,
+                            'sha256': digest,
+                        })
+
+                # 3b) Caminho diferente apenas se único entre arquivados, único entre novos e ausente entre ativos.
+                active_sigs = {(a[3], a[5]) for a in active_items}
+                arch_by_sig = {}
+                for arch in archived_items:
+                    if arch[0] not in restored_ids:
+                        arch_by_sig.setdefault((arch[3], arch[5]), []).append(arch)
+
+                rem_new_by_sig = {}
+                for new_key, val in present_by_key.items():
+                    if new_key not in matched_present_keys:
+                        rem_new_by_sig.setdefault((val[2], val[1]), []).append((new_key, val))
+
+                for sig, n_list in rem_new_by_sig.items():
+                    a_list = arch_by_sig.get(sig, [])
+                    if len(a_list) == 1 and len(n_list) == 1 and sig not in active_sigs:
+                        arch_id, old_rel, _old_key, kind, rev, digest = a_list[0]
+                        new_key, (new_rel, _new_sha, _new_kind) = n_list[0]
+                        db.execute(
+                            '''UPDATE sync_file SET relative_path=?, path_key=?, last_sync=CURRENT_TIMESTAMP
+                            WHERE item_id=?''',
+                            (new_rel, new_key, arch_id),
+                        )
+                        _update_title_on_move(db, arch_id, kind, old_rel, new_rel)
+                        db.execute('UPDATE item SET archived_at=NULL WHERE id=?', (arch_id,))
+                        restored_ids.add(arch_id)
+                        matched_present_keys.add(new_key)
+                        restored.append({
+                            'item_id': arch_id,
+                            'old_relative_path': old_rel,
+                            'relative_path': new_rel,
+                            'revision': rev,
+                            'sha256': digest,
+                        })
+
+                # 4) Arquivamento seguro dos ativos ausentes (com trava contra arquivamento em massa).
+                to_archive = [a for a in active_items if a[0] not in matched_active_ids]
+                total_active = len(active_items)
+                if to_archive and not allow_mass_archive:
+                    if total_active >= 2 and len(present_by_key) == 0:
+                        mass_archive_blocked = True
+                        block_reason = 'empty_snapshot'
+                    elif len(to_archive) >= 5 and (len(to_archive) / total_active) >= 0.8:
+                        mass_archive_blocked = True
+                        block_reason = 'mass_archive_threshold'
+
+                if not mass_archive_blocked:
+                    for item_id, old_rel, _old_key, _kind, rev, digest in to_archive:
+                        db.execute(
+                            'UPDATE item SET archived_at=COALESCE(archived_at, CURRENT_TIMESTAMP) WHERE id=?',
+                            (item_id,),
+                        )
+                        archived.append({
+                            'item_id': item_id,
+                            'relative_path': old_rel,
+                            'revision': rev,
+                            'sha256': digest,
+                        })
+
+                db.execute(
+                    'UPDATE device SET last_seen=CURRENT_TIMESTAMP WHERE id=(SELECT device_id FROM folder WHERE id=?)',
+                    (folder_id,),
+                )
+
+            for r in restored:
+                rev_id = self._should_enqueue_item(db, r['item_id'])
+                if rev_id is not None:
+                    enqueue_ids.append(rev_id)
+
+        for rev_id in enqueue_ids:
+            self.worker.enqueue(rev_id)
+
+        return {
+            'folder_id': folder_id,
+            'moved': moved,
+            'restored': restored,
+            'archived': archived,
+            'ambiguous': ambiguous,
+            'mass_archive_blocked': mass_archive_blocked,
+            'block_reason': block_reason,
+        }
+
     def reindex_item(self, item_id):
         with self._open() as lib:
             db = lib.db
-            row = db.execute("""SELECT i.kind, r.id, r.number, coalesce(x.status, 'pending')
+            row = db.execute("""SELECT i.kind, i.archived_at, r.id, r.number, coalesce(x.status, 'pending')
                 FROM item i JOIN current_revision r ON r.item_id=i.id
                 LEFT JOIN extraction x ON x.revision_id=r.id
                 WHERE i.id=?""", (item_id,)).fetchone()
             if not row:
                 raise NotFoundError('Item não encontrado')
-            kind, rev_id, number, ext_status = row
+            kind, archived_at, rev_id, number, ext_status = row
+            if archived_at is not None:
+                raise ConflictError('Restaure o item antes de reindexar.')
             if kind != 'document':
                 raise ValueError('Apenas documentos PDF podem ser reindexados.')
             if ext_status == 'working':
@@ -427,7 +776,8 @@ class LibraryService:
             'queued': queued,
         }
 
-    def list_items(self, folder_id=None, kind=None, citation_key=None, tag=None, q=None, limit=100, offset=0):
+    def list_items(self, folder_id=None, kind=None, citation_key=None, tag=None, q=None,
+                   include_archived=False, archived_only=False, limit=100, offset=0):
         if kind is not None and kind not in MEDIA_TYPES:
             raise ValueError('Tipo inválido. Use note, document ou bibliography.')
         if not 1 <= limit <= 500 or offset < 0:
@@ -436,6 +786,10 @@ class LibraryService:
             db = lib.db
             clauses = []
             params = []
+            if archived_only:
+                clauses.append('i.archived_at IS NOT NULL')
+            elif not include_archived:
+                clauses.append('i.archived_at IS NULL')
             if folder_id:
                 clauses.append('s.folder_id=?')
                 params.append(folder_id)
@@ -454,7 +808,7 @@ class LibraryService:
                     WHERE it.item_id=i.id AND t.name=?)""")
                 params.append(tag_clean)
             where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
-            rows = db.execute(f"""SELECT i.id, i.kind, i.title, i.created_at,
+            rows = db.execute(f"""SELECT i.id, i.kind, i.title, i.created_at, i.archived_at,
                 s.folder_id, s.relative_path, s.last_sync,
                 r.id, r.number, r.digest, o.byte_count, coalesce(x.status, 'pending')
                 FROM item i JOIN current_revision r ON r.item_id=i.id
@@ -475,11 +829,15 @@ class LibraryService:
             query_text = (q or '').strip().casefold()
             note_hits = set()
             if query_text:
-                note_hits = {row[0] for row in lib.search(q.strip())}
+                note_hits = {
+                    row[0] for row in lib.search(
+                        q.strip(), include_archived=(include_archived or archived_only)
+                    )
+                }
 
             items = []
             for row in rows:
-                item_id, item_kind, title, created_at, fld, rel_path, last_sync, rev_id, number, digest, byte_count, ext_status = row
+                item_id, item_kind, title, created_at, archived_at, fld, rel_path, last_sync, rev_id, number, digest, byte_count, ext_status = row
                 item_keys = keys_map.get(item_id, [])
                 item_tags = tags_map.get(item_id, [])
                 if query_text:
@@ -500,6 +858,8 @@ class LibraryService:
                     'indexed': indexed,
                     'citation_keys': item_keys,
                     'tags': item_tags,
+                    'archived': archived_at is not None,
+                    'archived_at': archived_at,
                     'created_at': created_at,
                     'last_sync': last_sync,
                 })
@@ -515,7 +875,7 @@ class LibraryService:
         with self._open() as lib:
             db = lib.db
             item = db.execute(
-                """SELECT i.id, i.kind, i.title, s.folder_id, s.relative_path
+                """SELECT i.id, i.kind, i.title, s.folder_id, s.relative_path, i.archived_at
                 FROM item i LEFT JOIN sync_file s ON s.item_id=i.id WHERE i.id=?""",
                 (item_id,),
             ).fetchone()
@@ -543,6 +903,8 @@ class LibraryService:
                 'title': item[2],
                 'folder_id': item[3],
                 'relative_path': item[4],
+                'archived': item[5] is not None,
+                'archived_at': item[5],
                 'current_version': versions[-1]['revision'] if versions else 0,
                 'versions': versions,
             }
@@ -593,7 +955,7 @@ class LibraryService:
                 raw_hits = db.execute('''SELECT r.item_id, r.number, c.content FROM search
                     JOIN chunk c ON c.id=search.rowid JOIN current_revision r ON r.id=c.revision_id
                     JOIN item i ON i.id=r.item_id
-                    WHERE i.kind='note' AND search MATCH ? ORDER BY bm25(search) LIMIT 30''', (expr,)).fetchall()
+                    WHERE i.kind='note' AND i.archived_at IS NULL AND search MATCH ? ORDER BY bm25(search) LIMIT 30''', (expr,)).fetchall()
         if not raw_hits:
             return []
         item_ids = list({item_id for item_id, _, _ in raw_hits})
@@ -602,7 +964,7 @@ class LibraryService:
             row[0]: (row[1], row[2])
             for row in db.execute(f"""SELECT i.id, i.title, coalesce(s.relative_path,'')
                 FROM item i LEFT JOIN sync_file s ON s.item_id=i.id
-                WHERE i.id IN ({placeholders}) AND i.kind='note'""", tuple(item_ids)).fetchall()
+                WHERE i.id IN ({placeholders}) AND i.kind='note' AND i.archived_at IS NULL""", tuple(item_ids)).fetchall()
         }
         keys_map = self._keys_for_items(db, item_ids)
         tags_map = self._tags_for_items(db, item_ids)
@@ -677,7 +1039,8 @@ class LibraryService:
                     allowed_items = {
                         row[0] for row in lib.db.execute("""SELECT it.item_id
                             FROM item_tag it JOIN tag t ON t.id=it.tag_id
-                            WHERE t.name=?""", (tag_clean,)).fetchall()
+                            JOIN item i ON i.id=it.item_id
+                            WHERE t.name=? AND i.archived_at IS NULL""", (tag_clean,)).fetchall()
                     }
                     if not allowed_items:
                         return base_response
@@ -687,7 +1050,7 @@ class LibraryService:
                         JOIN chunk c ON c.id=e.chunk_id
                         JOIN current_revision r ON r.id=c.revision_id
                         JOIN item i ON i.id=r.item_id
-                        WHERE i.kind='note' AND e.model_id=? LIMIT 1""", (MODEL_ID,)).fetchone() is not None
+                        WHERE i.kind='note' AND i.archived_at IS NULL AND e.model_id=? LIMIT 1""", (MODEL_ID,)).fetchone() is not None
                     if not has_note_emb or not self._can_embed():
                         base_response['results'] = self._search_notes(
                             lib.db, lib, clean_query, effective_key, limit, allowed_items=allowed_items
@@ -701,6 +1064,10 @@ class LibraryService:
                             encoder = self._get_encoder()
                         engine = Search(lib, encoder)
                     except ValueError:
+                        self._search_engine = None
+                        self._search_sig = None
+                        self._refined_engine = None
+                        self._refined_sig = None
                         if effective_scope in ('all', 'notes'):
                             base_response['results'] = self._search_notes(
                                 lib.db, lib, clean_query, effective_key, limit, allowed_items=allowed_items
@@ -727,6 +1094,7 @@ class LibraryService:
                             self._refined_engine = Refined(lib, models_dir=self.models_dir)
                         except ValueError:
                             self._refined_engine = None
+                            self._refined_sig = None
                         else:
                             self._refined_sig = sig
                     refined_ready = self._refined_engine is not None

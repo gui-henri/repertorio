@@ -313,6 +313,186 @@ describe('apiClient.js + sync.js integration tests against live uvicorn', () => 
     );
     await assert.rejects(() => client.listWorks(), err => err instanceof ApiError && err.status === 401);
   });
+
+  it('reconciles moves, ambiguous copies, archive/restore and disconnected folders', async () => {
+    const tokenOut = execFileSync(
+      PYTHON,
+      ['-B', '-X', 'utf8', path.join(REPO_ROOT, 'backend', 'tokens.py'), '--data', dataDir, 'criar', 'vscode-reconcile'],
+      { encoding: 'utf8' },
+    );
+    const jsonBlock = tokenOut.slice(tokenOut.indexOf('{'), tokenOut.lastIndexOf('}') + 1);
+    const issued = JSON.parse(jsonBlock);
+    const client = new RepertorioClient({ baseUrl, getToken: async () => issued.token });
+
+    const watchDir = path.join(tmpDir, 'pasta-reconcile');
+    const stateFile = path.join(tmpDir, 'reconcile-state.json');
+    fs.mkdirSync(path.join(watchDir, 'notas'), { recursive: true });
+    fs.mkdirSync(path.join(watchDir, 'referencias'), { recursive: true });
+
+    const bibPath = path.join(watchDir, 'referencias', 'refs.bib');
+    fs.writeFileSync(bibPath, '@article{rec2026,title={Obra Rec},year=2026,doi={10.1000/rec2026}}');
+
+    const origPath = path.join(watchDir, 'notas', 'orig.md');
+    const v1 = Buffer.from('# Nota Reconciliada\nPrimeira versao unica de reconciliacao.\n', 'utf8');
+    const v2 = Buffer.from('# Nota Reconciliada\nSegunda versao unica de reconciliacao.\n', 'utf8');
+    fs.writeFileSync(origPath, v1);
+
+    const s1 = await syncFolder(watchDir, client, stateFile, {
+      deviceName: 'vscode-reconcile',
+      label: 'pasta-rec',
+      requireStability: false,
+    });
+    const noteId = s1.report['notas/orig.md'].item_id;
+    const folderId = s1.state.folder_id;
+    assert.ok(noteId);
+
+    // Vincula obra e cria segunda revisão
+    await client.importFile({
+      folderId,
+      relativePath: 'notas/orig.md',
+      bytes: v2,
+      sha256: crypto.createHash('sha256').update(v2).digest('hex'),
+      baseVersion: 1,
+      citationKeys: ['rec2026'],
+    });
+    fs.writeFileSync(origPath, v2);
+    // Sincroniza estado local com revisão 2
+    await syncFolder(watchDir, client, stateFile, {
+      deviceName: 'vscode-reconcile',
+      label: 'pasta-rec',
+      requireStability: false,
+    });
+
+    // Mover/renomear preserva identidade, versões e vínculo
+    const movedDir = path.join(watchDir, 'notas', 'sub');
+    fs.mkdirSync(movedDir, { recursive: true });
+    const movedPath = path.join(movedDir, 'movida.md');
+    fs.renameSync(origPath, movedPath);
+
+    const sMove = await syncFolder(watchDir, client, stateFile, {
+      deviceName: 'vscode-reconcile',
+      label: 'pasta-rec',
+      requireStability: false,
+    });
+    assert.equal(sMove.report['notas/sub/movida.md'].status, 'movido');
+    assert.equal(sMove.report['notas/sub/movida.md'].item_id, noteId);
+    const vers = await client.getItemVersions(noteId);
+    assert.deepEqual(vers.versions.map(v => v.revision), [1, 2]);
+    assert.equal(vers.relative_path, 'notas/sub/movida.md');
+    const byWork = await client.listItems({ folder_id: folderId, citation_key: 'rec2026' });
+    assert.equal(byWork.total, 1);
+    assert.equal(byWork.items[0].item_id, noteId);
+
+    // Exclusão local arquiva, oculta da busca e listagem padrão, mas preserva histórico
+    fs.unlinkSync(movedPath);
+    const sDel = await syncFolder(watchDir, client, stateFile, {
+      deviceName: 'vscode-reconcile',
+      label: 'pasta-rec',
+      requireStability: false,
+    });
+    assert.equal(sDel.report['notas/sub/movida.md'].status, 'arquivado');
+    const hiddenItems = await client.listItems({ folder_id: folderId });
+    assert.equal(hiddenItems.items.some(i => i.item_id === noteId), false);
+    const allItems = await client.listItems({ folder_id: folderId, include_archived: true });
+    assert.equal(allItems.items.some(i => i.item_id === noteId && i.archived), true);
+    const searchHidden = await client.search({ query: 'reconciliacao', mode: 'notes' });
+    assert.equal(searchHidden.results.some(r => r.item_id === noteId), false);
+    const keptV1 = await client.getVersionContent(noteId, 1);
+    assert.deepEqual(keptV1.bytes, v1);
+
+    // Restauração automática quando o arquivo retorna com mesmo conteúdo
+    fs.writeFileSync(movedPath, v2);
+    const sRest = await syncFolder(watchDir, client, stateFile, {
+      deviceName: 'vscode-reconcile',
+      label: 'pasta-rec',
+      requireStability: false,
+    });
+    assert.equal(sRest.report['notas/sub/movida.md'].status, 'restaurado');
+    assert.equal(sRest.report['notas/sub/movida.md'].item_id, noteId);
+    const searchBack = await client.search({ query: 'reconciliacao', mode: 'notes' });
+    assert.equal(searchBack.results.some(r => r.item_id === noteId), true);
+
+    // Pasta desconectada (removida) não arquiva nada
+    const backupDir = path.join(tmpDir, 'pasta-reconcile-backup');
+    fs.renameSync(watchDir, backupDir);
+    const sMissing = await syncFolder(watchDir, client, stateFile, {
+      deviceName: 'vscode-reconcile',
+      label: 'pasta-rec',
+      requireStability: false,
+    });
+    assert.equal(sMissing.status, 'pasta_indisponivel');
+    assert.equal(sMissing.reconciliation.mass_archive_blocked, true);
+    assert.equal((await client.listItems({ folder_id: folderId })).total, 2);
+
+    // Diretório vazio no lugar (novo inode / volume desmontado) não arquiva nada
+    fs.mkdirSync(watchDir, { recursive: true });
+    const sEmptyMount = await syncFolder(watchDir, client, stateFile, {
+      deviceName: 'vscode-reconcile',
+      label: 'pasta-rec',
+      requireStability: false,
+    });
+    assert.equal(sEmptyMount.status, 'pasta_indisponivel');
+    assert.equal(sEmptyMount.reconciliation.mass_archive_blocked, true);
+    assert.equal((await client.listItems({ folder_id: folderId })).total, 2);
+
+    // Restaura pasta original e confirma arquivamento/restauração via API explícita
+    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.renameSync(backupDir, watchDir);
+    await client.archiveItem(noteId);
+    assert.equal((await client.listItems({ folder_id: folderId, archived_only: true })).items[0].item_id, noteId);
+    await client.restoreItem(noteId);
+    assert.equal((await client.listItems({ folder_id: folderId })).total, 2);
+
+    // Cópias ambíguas (2 ausentes -> 1 nova) não são unidas pelo syncFolder
+    const dupContent = Buffer.from('# Copia Ambigua\nMesmo conteudo exato.\n', 'utf8');
+    const c1Path = path.join(watchDir, 'notas', 'dup1.md');
+    const c2Path = path.join(watchDir, 'notas', 'dup2.md');
+    fs.writeFileSync(c1Path, dupContent);
+    fs.writeFileSync(c2Path, dupContent);
+    const sDup = await syncFolder(watchDir, client, stateFile, {
+      deviceName: 'vscode-reconcile',
+      label: 'pasta-rec',
+      requireStability: false,
+    });
+    const dup1Id = sDup.report['notas/dup1.md'].item_id;
+    const dup2Id = sDup.report['notas/dup2.md'].item_id;
+    assert.notEqual(dup1Id, dup2Id);
+
+    fs.unlinkSync(c1Path);
+    fs.unlinkSync(c2Path);
+    const cNewPath = path.join(watchDir, 'notas', 'dup-novo.md');
+    fs.writeFileSync(cNewPath, dupContent);
+    const sAmb = await syncFolder(watchDir, client, stateFile, {
+      deviceName: 'vscode-reconcile',
+      label: 'pasta-rec',
+      requireStability: false,
+    });
+    assert.equal(sAmb.reconciliation.ambiguous.length, 1);
+    assert.equal(sAmb.report['notas/dup-novo.md'].status, 'enviado');
+    assert.ok(![dup1Id, dup2Id].includes(sAmb.report['notas/dup-novo.md'].item_id));
+    assert.equal(sAmb.report['notas/dup1.md'].status, 'arquivado');
+    assert.equal(sAmb.report['notas/dup2.md'].status, 'arquivado');
+
+    // Arquivo confirmado temporariamente vazio (0 bytes) não deve ser arquivado
+    fs.writeFileSync(cNewPath, '');
+    const sEmptyFile = await syncFolder(watchDir, client, stateFile, {
+      deviceName: 'vscode-reconcile',
+      label: 'pasta-rec',
+      requireStability: false,
+    });
+    assert.equal(sEmptyFile.report['notas/dup-novo.md'].status, 'ignorado');
+    assert.equal(sEmptyFile.reconciliation.mass_archive_blocked, true);
+    assert.equal(sEmptyFile.reconciliation.block_reason, 'incomplete_snapshot');
+    assert.equal((await client.listItems({ folder_id: folderId })).items.some(i => i.relative_path === 'notas/dup-novo.md'), true);
+    fs.writeFileSync(cNewPath, dupContent);
+
+    // Garante que extension.js escuta onDidDelete nos dois observadores e respeita folder_id na restauração
+    const extSrc = fs.readFileSync(path.join(__dirname, 'extension.js'), 'utf8');
+    assert.match(extSrc, /libWatcher\.onDidDelete\(/);
+    assert.match(extSrc, /syncWatcher\.onDidDelete\(/);
+    assert.match(extSrc, /folder_id === restored\.folder_id/);
+    assert.match(extSrc, /isInsideOrEqual\(resolvedRoot, dest\)/);
+  });
 });
 
 describe('LocalEngine automatic lifecycle tests', () => {

@@ -52,12 +52,14 @@ function validateWatchDir(folder, forbiddenAncestors = []) {
 
 function loadState(stateFile) {
   if (!stateFile || !fs.existsSync(stateFile)) {
-    return { device_id: null, folder_id: null, confirmed: {} };
+    return { device_id: null, folder_id: null, root_dev: null, root_ino: null, confirmed: {} };
   }
   const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
   return {
     device_id: parsed.device_id || null,
     folder_id: parsed.folder_id || null,
+    root_dev: typeof parsed.root_dev === 'number' ? parsed.root_dev : null,
+    root_ino: typeof parsed.root_ino === 'number' ? parsed.root_ino : null,
     confirmed: parsed.confirmed && typeof parsed.confirmed === 'object' ? parsed.confirmed : {},
   };
 }
@@ -78,7 +80,7 @@ function captureFile(fullPath) {
   const data = fs.readFileSync(fullPath);
   const after = fs.lstatSync(fullPath);
   if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || data.length !== before.size) {
-    return null;
+    return { unstable: true };
   }
   const ext = path.extname(fullPath).toLowerCase();
   if (ext === '.pdf') {
@@ -129,34 +131,191 @@ async function syncFolder(folder, client, stateFile, options = {}) {
     previous = new Map(),
     forbiddenAncestors = [],
     includeDirs = null,
+    allowMassArchive = false,
   } = options;
+
+  const state = loadState(stateFile);
+  const rawFolder = folder ? path.resolve(folder) : '';
+  const unavailableResult = reason => ({
+    status: 'pasta_indisponivel',
+    report: {},
+    current: new Map(),
+    state,
+    reconciliation: {
+      moved: [],
+      restored: [],
+      archived: [],
+      ambiguous: [],
+      mass_archive_blocked: true,
+      block_reason: reason,
+    },
+  });
+
+  if (state.folder_id && (!rawFolder || !fs.existsSync(rawFolder))) {
+    return unavailableResult('folder_unavailable');
+  }
 
   const rootDir = validateWatchDir(folder, forbiddenAncestors);
   if (stateFile && isInsideOrEqual(rootDir, path.resolve(stateFile)) && !includeDirs) {
     throw new Error('O arquivo de estado deve ficar fora da pasta autorizada.');
   }
-  const state = loadState(stateFile);
+
+  let rootStat;
+  let listedFiles;
+  try {
+    rootStat = fs.statSync(rootDir);
+    listedFiles = listAuthorizedFiles(rootDir, includeDirs);
+  } catch {
+    if (state.folder_id) return unavailableResult('folder_unavailable');
+    throw new Error(`Pasta autorizada inacessível: ${rootDir}`);
+  }
+
+  const hadConfirmed = Object.keys(state.confirmed).length > 0;
+  const devInoChanged = state.root_dev !== null && state.root_ino !== null
+    && (state.root_dev !== rootStat.dev || state.root_ino !== rootStat.ino);
+  const missingAllIncludeDirs = Boolean(
+    includeDirs && includeDirs.length > 0 && hadConfirmed
+    && includeDirs.every(d => !fs.existsSync(path.join(rootDir, d))),
+  );
+  if (state.folder_id && ((devInoChanged && listedFiles.length === 0) || missingAllIncludeDirs)) {
+    return unavailableResult(devInoChanged ? 'volume_changed' : 'include_dirs_missing');
+  }
+
   const current = new Map();
   const report = {};
+  const capturedEntries = [];
+  let unstableReads = false;
+  let incompleteSnapshot = false;
+
+  for (const { rel, full } of listedFiles) {
+    try {
+      const captured = captureFile(full);
+      if (!captured) {
+        if (state.confirmed[rel]) incompleteSnapshot = true;
+        report[rel] = { status: 'ignorado' };
+        continue;
+      }
+      if (captured.unstable) {
+        unstableReads = true;
+        report[rel] = { status: 'aguardando_estabilidade' };
+        continue;
+      }
+      current.set(rel, captured.signature);
+      capturedEntries.push({ rel, full, captured });
+    } catch (err) {
+      if (err && (err.code === 'EBUSY' || err.code === 'EAGAIN' || err.code === 'EPERM')) {
+        unstableReads = true;
+      } else {
+        incompleteSnapshot = true;
+      }
+      report[rel] = { status: 'erro', detail: String(err && err.message || err) };
+    }
+  }
+
+  let reconciliation = null;
+  const reconciledPaths = new Set();
+  if (state.folder_id && typeof client.reconcileFolder === 'function') {
+    if (unstableReads || incompleteSnapshot) {
+      reconciliation = {
+        moved: [],
+        restored: [],
+        archived: [],
+        ambiguous: [],
+        mass_archive_blocked: true,
+        block_reason: unstableReads ? 'unstable_read' : 'incomplete_snapshot',
+      };
+    } else {
+      try {
+        reconciliation = await client.reconcileFolder(state.folder_id, {
+          files: capturedEntries.map(({ rel, captured }) => ({
+            relative_path: rel,
+            sha256: captured.sha,
+          })),
+          rootAvailable: true,
+          allowMassArchive,
+        });
+        let stateDirty = false;
+        for (const m of reconciliation.moved || []) {
+          if (m.old_relative_path && m.old_relative_path !== m.relative_path) {
+            delete state.confirmed[m.old_relative_path];
+          }
+          state.confirmed[m.relative_path] = {
+            item_id: m.item_id,
+            revision: m.revision,
+            sha256: m.sha256,
+          };
+          reconciledPaths.add(m.relative_path);
+          report[m.relative_path] = {
+            status: 'movido',
+            item_id: m.item_id,
+            revision: m.revision,
+            old_relative_path: m.old_relative_path,
+          };
+          stateDirty = true;
+        }
+        for (const r of reconciliation.restored || []) {
+          if (r.old_relative_path && r.old_relative_path !== r.relative_path) {
+            delete state.confirmed[r.old_relative_path];
+          }
+          state.confirmed[r.relative_path] = {
+            item_id: r.item_id,
+            revision: r.revision,
+            sha256: r.sha256,
+          };
+          reconciledPaths.add(r.relative_path);
+          report[r.relative_path] = {
+            status: 'restaurado',
+            item_id: r.item_id,
+            revision: r.revision,
+            old_relative_path: r.old_relative_path,
+          };
+          stateDirty = true;
+        }
+        for (const a of reconciliation.archived || []) {
+          delete state.confirmed[a.relative_path];
+          report[a.relative_path] = {
+            status: 'arquivado',
+            item_id: a.item_id,
+            revision: a.revision,
+          };
+          stateDirty = true;
+        }
+        if (stateDirty) {
+          state.root_dev = rootStat.dev;
+          state.root_ino = rootStat.ino;
+          saveState(stateFile, state);
+        }
+      } catch (err) {
+        reconciliation = {
+          moved: [],
+          restored: [],
+          archived: [],
+          ambiguous: [],
+          mass_archive_blocked: true,
+          block_reason: 'reconcile_error',
+          error: String(err && err.message || err),
+        };
+      }
+    }
+  }
 
   const ensureFolder = async () => {
     if (state.folder_id) return state.folder_id;
     const created = await client.registerFolder(deviceName, label, state.device_id || undefined);
     state.device_id = created.device_id;
     state.folder_id = created.folder_id;
+    state.root_dev = rootStat.dev;
+    state.root_ino = rootStat.ino;
     saveState(stateFile, state);
     return state.folder_id;
   };
 
-  for (const { rel, full } of listAuthorizedFiles(rootDir, includeDirs)) {
+  for (const { rel, captured } of capturedEntries) {
     try {
-      const captured = captureFile(full);
-      if (!captured) {
-        report[rel] = { status: 'ignorado' };
+      const known = state.confirmed[rel];
+      if (reconciledPaths.has(rel) && known && known.sha256 === captured.sha) {
         continue;
       }
-      current.set(rel, captured.signature);
-      const known = state.confirmed[rel];
       if (known && known.sha256 === captured.sha) {
         report[rel] = { status: 'inalterado', revision: known.revision };
         continue;
@@ -179,6 +338,8 @@ async function syncFolder(folder, client, stateFile, options = {}) {
         revision: body.revision,
         sha256: body.sha256,
       };
+      state.root_dev = rootStat.dev;
+      state.root_ino = rootStat.ino;
       saveState(stateFile, state);
       report[rel] = {
         status: body.created ? 'enviado' : 'ja_confirmado',
@@ -194,12 +355,18 @@ async function syncFolder(folder, client, stateFile, options = {}) {
     }
   }
 
-  // Exclusões locais nunca apagam o histórico remoto.
-  return { report, current, state };
+  if (state.folder_id && (state.root_dev !== rootStat.dev || state.root_ino !== rootStat.ino)) {
+    state.root_dev = rootStat.dev;
+    state.root_ino = rootStat.ino;
+    saveState(stateFile, state);
+  }
+
+  return { status: 'ok', report, current, state, reconciliation };
 }
 
 module.exports = {
   MAX_BYTES,
+  isInsideOrEqual,
   validateWatchDir,
   listAuthorizedFiles,
   syncFolder,

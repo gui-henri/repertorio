@@ -141,7 +141,7 @@ class ApiTests(unittest.TestCase):
         h = self.client.get('/health')
         self.assertEqual(h.status_code, 200)
         self.assertEqual(h.json()['status'], 'ok')
-        self.assertEqual(h.json()['schema_version'], 1)
+        self.assertEqual(h.json()['schema_version'], 2)
 
         r1 = self.register('notebook', 'mestrado')
         self.assertEqual(r1.status_code, 201)
@@ -574,6 +574,202 @@ class ApiTests(unittest.TestCase):
             self.client.get(f'/v1/items/{item_id}/versions/1/content').content,
             b'# Ideia inicial\nConteudo v1',
         )
+
+    def test_reconcile_move_rename_preserves_identity_and_rejects_ambiguous_copies(self):
+        folder_id = self.register().json()['folder_id']
+        bib = b'@article{silva2025,title={Obra Reconcile},year=2025,doi={10.1000/rec}}'
+        self.assertEqual(self.upload(folder_id, 'referencias/base.bib', bib).status_code, 201)
+
+        v1 = '# Titulo Fixo\nNota sobre reconciliacao segura.\n'.encode('utf-8')
+        v2 = '# Titulo Fixo\nNota revisada sobre reconciliacao segura.\n'.encode('utf-8')
+        r1 = self.upload(folder_id, 'notas/orig.md', v1, citation_keys=['silva2025'])
+        self.assertEqual(r1.status_code, 201)
+        item_id = r1.json()['item_id']
+        r2 = self.upload(folder_id, 'notas/orig.md', v2, base_version=1)
+        self.assertEqual(r2.status_code, 201)
+
+        # Move/rename 1-para-1 preserva item_id, revisões, título e vínculo
+        rec = self.client.post(f'/v1/folders/{folder_id}/reconcile', json={
+            'files': [
+                {'relative_path': 'referencias/base.bib', 'sha256': checksum(bib)},
+                {'relative_path': 'notas/pasta/renomeada.md', 'sha256': checksum(v2)},
+            ],
+        })
+        self.assertEqual(rec.status_code, 200, rec.text)
+        body = rec.json()
+        self.assertEqual(len(body['moved']), 1)
+        self.assertEqual(body['moved'][0]['item_id'], item_id)
+        self.assertEqual(body['moved'][0]['old_relative_path'], 'notas/orig.md')
+        self.assertEqual(body['moved'][0]['relative_path'], 'notas/pasta/renomeada.md')
+        self.assertEqual(body['archived'], [])
+
+        vers = self.client.get(f'/v1/items/{item_id}/versions').json()
+        self.assertEqual([v['revision'] for v in vers['versions']], [1, 2])
+        self.assertEqual(vers['relative_path'], 'notas/pasta/renomeada.md')
+        self.assertEqual(vers['title'], 'Titulo Fixo')
+        items = self.client.get('/v1/items', params={'citation_key': 'silva2025'}).json()
+        self.assertEqual(items['total'], 1)
+        self.assertEqual(items['items'][0]['item_id'], item_id)
+
+        # Cópias ambíguas: 2 ausentes com mesmo hash e 1 novo -> NÃO unir
+        dup_bytes = '# Copia Dupla\nTexto identico duplicado.\n'.encode('utf-8')
+        dup_sha = checksum(dup_bytes)
+        d1 = self.upload(folder_id, 'notas/copia1.md', dup_bytes)
+        d2 = self.upload(folder_id, 'notas/copia2.md', dup_bytes)
+        self.assertEqual(d1.status_code, 201)
+        self.assertEqual(d2.status_code, 201)
+        self.assertNotEqual(d1.json()['item_id'], d2.json()['item_id'])
+
+        rec_amb = self.client.post(f'/v1/folders/{folder_id}/reconcile', json={
+            'files': [
+                {'relative_path': 'referencias/base.bib', 'sha256': checksum(bib)},
+                {'relative_path': 'notas/pasta/renomeada.md', 'sha256': checksum(v2)},
+                {'relative_path': 'notas/copia-nova.md', 'sha256': dup_sha},
+            ],
+        })
+        self.assertEqual(rec_amb.status_code, 200)
+        amb_body = rec_amb.json()
+        self.assertEqual(amb_body['moved'], [])
+        self.assertEqual(len(amb_body['ambiguous']), 1)
+        self.assertEqual(len(amb_body['archived']), 2)
+
+        # Novo caminho entra como item independente
+        d3 = self.upload(folder_id, 'notas/copia-nova.md', dup_bytes)
+        self.assertEqual(d3.status_code, 201)
+        self.assertNotIn(d3.json()['item_id'], {d1.json()['item_id'], d2.json()['item_id']})
+
+        # Cópia sem remoção do original não une
+        rec_copy = self.client.post(f'/v1/folders/{folder_id}/reconcile', json={
+            'files': [
+                {'relative_path': 'referencias/base.bib', 'sha256': checksum(bib)},
+                {'relative_path': 'notas/pasta/renomeada.md', 'sha256': checksum(v2)},
+                {'relative_path': 'notas/copia-nova.md', 'sha256': dup_sha},
+                {'relative_path': 'notas/copia-extra.md', 'sha256': dup_sha},
+            ],
+        })
+        self.assertEqual(rec_copy.status_code, 200)
+        self.assertEqual(rec_copy.json()['moved'], [])
+        self.assertEqual(rec_copy.json()['archived'], [])
+
+        # Renomeação apenas de maiúsculas/minúsculas mantém identidade
+        rec_case = self.client.post(f'/v1/folders/{folder_id}/reconcile', json={
+            'files': [
+                {'relative_path': 'referencias/base.bib', 'sha256': checksum(bib)},
+                {'relative_path': 'notas/Pasta/Renomeada.md', 'sha256': checksum(v2)},
+                {'relative_path': 'notas/copia-nova.md', 'sha256': dup_sha},
+            ],
+        })
+        self.assertEqual(rec_case.status_code, 200)
+        self.assertEqual(len(rec_case.json()['moved']), 1)
+        self.assertEqual(rec_case.json()['moved'][0]['item_id'], item_id)
+        self.assertEqual(rec_case.json()['moved'][0]['relative_path'], 'notas/Pasta/Renomeada.md')
+
+    def test_archive_hides_from_search_and_allows_restore(self):
+        folder_id = self.register().json()['folder_id']
+        pdf_id, key, _doi = self.seed_indexed_pdf(folder_id)
+        note_bytes = '---\ntags: [arquivotest]\n---\n# Nota Teste\nBalanceamento de carga secreto.\n'.encode('utf-8')
+        note_res = self.upload(folder_id, 'notas/secreta.md', note_bytes, citation_keys=[key])
+        self.assertEqual(note_res.status_code, 201)
+        note_id = note_res.json()['item_id']
+
+        # Antes de arquivar, ambos aparecem
+        self.assertEqual(self.client.get('/v1/items').json()['total'], 3)
+        self.assertEqual(self.client.get('/v1/tags').json()['total'], 1)
+        self.assertEqual(self.client.get('/health').json()['archived_items'], 0)
+
+        # Arquivar PDF oculta de todas as buscas de documento, inclusive ao limpar cache
+        arch_pdf = self.client.post(f'/v1/items/{pdf_id}/archive')
+        self.assertEqual(arch_pdf.status_code, 200)
+        self.assertTrue(arch_pdf.json()['archived'])
+        self.assertEqual(self.client.get('/v1/items').json()['total'], 2)
+        self.assertEqual(self.client.get('/v1/items', params={'include_archived': True}).json()['total'], 3)
+        self.assertEqual(self.client.get('/v1/items', params={'archived_only': True}).json()['total'], 1)
+        self.assertEqual(self.client.get('/health').json()['archived_items'], 1)
+        self.assertEqual(self.client.post(f'/v1/items/{pdf_id}/reindex').status_code, 409)
+
+        for mode in ('hybrid', 'semantic', 'rerank', 'paragraphs', 'refined'):
+            sr = self.client.post('/v1/search', json={
+                'query': 'balanceamento de carga',
+                'mode': mode,
+                'scope': 'documents',
+            })
+            self.assertEqual(sr.status_code, 200)
+            self.assertEqual(sr.json()['results'], [], mode)
+
+        # Arquivar nota oculta de notes, tags e list_items
+        arch_note = self.client.post(f'/v1/items/{note_id}/archive')
+        self.assertEqual(arch_note.status_code, 200)
+        self.assertEqual(self.client.get('/v1/tags').json()['total'], 0)
+        notes_sr = self.client.post('/v1/search', json={'query': 'secreto', 'mode': 'notes'}).json()
+        self.assertEqual(notes_sr['results'], [])
+        self.assertEqual(self.client.get('/v1/items', params={'q': 'secreto'}).json()['total'], 0)
+        self.assertEqual(self.client.get('/v1/items', params={'q': 'secreto', 'include_archived': True}).json()['total'], 1)
+
+        # Conteúdo histórico continua disponível enquanto arquivado
+        self.assertEqual(self.client.get(f'/v1/items/{note_id}/versions/1/content').content, note_bytes)
+
+        # Restaurar ambos devolve à busca, às tags e ao health
+        self.assertEqual(self.client.post(f'/v1/items/{pdf_id}/restore').status_code, 200)
+        self.assertEqual(self.client.post(f'/v1/items/{note_id}/restore').status_code, 200)
+        self.assertEqual(self.client.get('/health').json()['archived_items'], 0)
+        self.assertEqual(self.client.get('/v1/tags').json()['total'], 1)
+        notes_sr2 = self.client.post('/v1/search', json={'query': 'secreto', 'mode': 'notes'}).json()
+        self.assertEqual(len(notes_sr2['results']), 1)
+        doc_sr2 = self.client.post('/v1/search', json={
+            'query': 'balanceamento de carga',
+            'mode': 'refined',
+            'scope': 'documents',
+        }).json()
+        self.assertGreaterEqual(len(doc_sr2['results']), 1)
+        self.assertTrue(all(r['item_id'] == pdf_id for r in doc_sr2['results']))
+
+    def test_reconcile_blocks_mass_archive_on_disconnected_or_empty_folder(self):
+        folder_id = self.register().json()['folder_id']
+        for i in range(6):
+            r = self.upload(folder_id, f'notas/n{i}.md', f'# Nota {i}\nTexto {i}.'.encode('utf-8'))
+            self.assertEqual(r.status_code, 201)
+
+        # 1) root_available=False bloqueia qualquer arquivamento
+        r_unavail = self.client.post(f'/v1/folders/{folder_id}/reconcile', json={
+            'files': [],
+            'root_available': False,
+        })
+        self.assertEqual(r_unavail.status_code, 200)
+        self.assertTrue(r_unavail.json()['mass_archive_blocked'])
+        self.assertEqual(r_unavail.json()['block_reason'], 'folder_unavailable')
+        self.assertEqual(self.client.get('/v1/items').json()['total'], 6)
+
+        # 2) Snapshot vazio com >= 2 ativos bloqueia arquivamento em massa
+        r_empty = self.client.post(f'/v1/folders/{folder_id}/reconcile', json={
+            'files': [],
+            'root_available': True,
+        })
+        self.assertEqual(r_empty.status_code, 200)
+        self.assertTrue(r_empty.json()['mass_archive_blocked'])
+        self.assertEqual(r_empty.json()['block_reason'], 'empty_snapshot')
+        self.assertEqual(self.client.get('/v1/items').json()['total'], 6)
+
+        # 3) >= 5 ausentes e >= 80% do acervo bloqueia arquivamento em massa
+        r_thresh = self.client.post(f'/v1/folders/{folder_id}/reconcile', json={
+            'files': [{'relative_path': 'notas/n0.md', 'sha256': checksum(b'# Nota 0\nTexto 0.')}],
+            'root_available': True,
+        })
+        self.assertEqual(r_thresh.status_code, 200)
+        self.assertTrue(r_thresh.json()['mass_archive_blocked'])
+        self.assertEqual(r_thresh.json()['block_reason'], 'mass_archive_threshold')
+        self.assertEqual(self.client.get('/v1/items').json()['total'], 6)
+
+        # 4) Override explícito allow_mass_archive=True permite arquivar
+        r_allow = self.client.post(f'/v1/folders/{folder_id}/reconcile', json={
+            'files': [{'relative_path': 'notas/n0.md', 'sha256': checksum(b'# Nota 0\nTexto 0.')}],
+            'root_available': True,
+            'allow_mass_archive': True,
+        })
+        self.assertEqual(r_allow.status_code, 200)
+        self.assertFalse(r_allow.json()['mass_archive_blocked'])
+        self.assertEqual(len(r_allow.json()['archived']), 5)
+        self.assertEqual(self.client.get('/v1/items').json()['total'], 1)
+        self.assertEqual(self.client.get('/v1/items', params={'archived_only': True}).json()['total'], 5)
 
 
 if __name__ == '__main__':

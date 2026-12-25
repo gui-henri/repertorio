@@ -145,6 +145,32 @@ class RepertorioClient {
     );
   }
 
+  moveItem(itemId, { relativePath, expectedSha256 = undefined }) {
+    const payload = { relative_path: relativePath };
+    if (expectedSha256) payload.expected_sha256 = expectedSha256;
+    return this._request(`/v1/items/${encodeURIComponent(itemId)}/move`, { method: 'POST', json: payload });
+  }
+
+  archiveItem(itemId) {
+    return this._request(`/v1/items/${encodeURIComponent(itemId)}/archive`, { method: 'POST' });
+  }
+
+  restoreItem(itemId, { relativePath = undefined } = {}) {
+    const payload = relativePath ? { relative_path: relativePath } : {};
+    return this._request(`/v1/items/${encodeURIComponent(itemId)}/restore`, { method: 'POST', json: payload });
+  }
+
+  reconcileFolder(folderId, { files = [], rootAvailable = true, allowMassArchive = false } = {}) {
+    return this._request(`/v1/folders/${encodeURIComponent(folderId)}/reconcile`, {
+      method: 'POST',
+      json: {
+        files,
+        root_available: Boolean(rootAvailable),
+        allow_mass_archive: Boolean(allowMassArchive),
+      },
+    });
+  }
+
   importFile({ folderId, relativePath, bytes, sha256, baseVersion = 0, citationKeys = [] }) {
     const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
     const digest = sha256 || crypto.createHash('sha256').update(buf).digest('hex');

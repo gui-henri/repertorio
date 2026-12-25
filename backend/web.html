@@ -104,7 +104,12 @@
   <section id="tab-items" class="panel hidden">
     <div class="row" style="justify-content:space-between;margin-bottom:10px">
       <h2 style="margin:0">Itens armazenados</h2>
-      <button id="items-refresh" type="button">Atualizar lista</button>
+      <div class="row">
+        <label class="muted" style="display:flex;gap:6px;align-items:center">
+          <input id="items-show-archived" type="checkbox"> Mostrar arquivados
+        </label>
+        <button id="items-refresh" type="button">Atualizar lista</button>
+      </div>
     </div>
     <div id="items-feedback"></div>
     <div style="overflow-x:auto">
@@ -310,7 +315,9 @@ async function runUpload(ev) {
 
 async function loadItems() {
   showMsg('items-feedback', 'Carregando…');
-  const resp = await apiFetch('/v1/items');
+  const includeArchived = el('items-show-archived').checked;
+  const qs = includeArchived ? '?include_archived=true' : '';
+  const resp = await apiFetch(`/v1/items${qs}`);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     showMsg('items-feedback', data.detail || `Erro HTTP ${resp.status}`, 'warn');
@@ -320,15 +327,21 @@ async function loadItems() {
   el('items-body').innerHTML = (data.items || []).map(item => {
     const badgeCls = item.extraction_status === 'error' ? 'badge err' : 'badge';
     const keys = (item.citation_keys || []).map(k => `<code>@${esc(k)}</code>`).join(' ') || '—';
+    const archivedBadge = item.archived ? '<span class="badge">arquivado</span>' : '';
     const actions = [
       `<button type="button" onclick="viewVersions('${esc(item.item_id)}')">Versões</button>`,
     ];
-    if (item.kind === 'document') {
-      actions.push(`<button type="button" onclick="reindexItem('${esc(item.item_id)}')">Reindexar</button>`);
-      actions.push(`<button type="button" onclick="linkPrompt('${esc(item.item_id)}')">Vincular obra</button>`);
+    if (item.archived) {
+      actions.push(`<button type="button" onclick="restoreItem('${esc(item.item_id)}')">Restaurar</button>`);
+    } else {
+      if (item.kind === 'document') {
+        actions.push(`<button type="button" onclick="reindexItem('${esc(item.item_id)}')">Reindexar</button>`);
+        actions.push(`<button type="button" onclick="linkPrompt('${esc(item.item_id)}')">Vincular obra</button>`);
+      }
+      actions.push(`<button type="button" onclick="archiveItem('${esc(item.item_id)}')">Arquivar</button>`);
     }
     return `<tr>
-      <td><strong>${esc(item.title)}</strong><div class="muted">${esc(item.relative_path || item.item_id)}</div></td>
+      <td><strong>${esc(item.title)}</strong> ${archivedBadge}<div class="muted">${esc(item.relative_path || item.item_id)}</div></td>
       <td>${esc(item.kind)}</td>
       <td>v${item.current_version}</td>
       <td><span class="${badgeCls}">${esc(item.extraction_status)}</span></td>
@@ -337,6 +350,20 @@ async function loadItems() {
     </tr>`;
   }).join('');
 }
+
+window.archiveItem = async function(itemId) {
+  const resp = await apiFetch(`/v1/items/${encodeURIComponent(itemId)}/archive`, { method: 'POST' });
+  const data = await resp.json().catch(() => ({}));
+  showMsg('items-feedback', resp.ok ? 'Item arquivado (histórico preservado).' : (data.detail || `Erro HTTP ${resp.status}`), resp.ok ? 'ok' : 'warn');
+  if (resp.ok) { loadItems(); refreshHealthAndWorks(); }
+};
+
+window.restoreItem = async function(itemId) {
+  const resp = await apiFetch(`/v1/items/${encodeURIComponent(itemId)}/restore`, { method: 'POST' });
+  const data = await resp.json().catch(() => ({}));
+  showMsg('items-feedback', resp.ok ? 'Item restaurado.' : (data.detail || `Erro HTTP ${resp.status}`), resp.ok ? 'ok' : 'warn');
+  if (resp.ok) { loadItems(); refreshHealthAndWorks(); }
+};
 
 window.viewVersions = async function(itemId) {
   const resp = await apiFetch(`/v1/items/${encodeURIComponent(itemId)}/versions`);
@@ -406,6 +433,7 @@ el('upload-file').addEventListener('change', () => {
   }
 });
 el('items-refresh').addEventListener('click', loadItems);
+el('items-show-archived').addEventListener('change', loadItems);
 el('token-save').addEventListener('click', () => {
   sessionStorage.setItem(TOKEN_KEY, el('token-input').value.trim());
   el('auth-msg').textContent = 'Token salvo apenas nesta aba.';

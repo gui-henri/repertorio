@@ -121,7 +121,7 @@ class Search:
         self.encoder=encoder
         limits={rev:body_end(text or '') for rev,text in c.db.execute('''SELECT x.revision_id,x.text_content
             FROM extraction x JOIN current_revision r ON r.id=x.revision_id
-            JOIN item i ON i.id=r.item_id WHERE i.kind='document' ''')}
+            JOIN item i ON i.id=r.item_id WHERE i.kind='document' AND i.archived_at IS NULL ''')}
         rows=c.db.execute("""SELECT ch.revision_id,ch.end_offset,i.kind,coalesce(s.relative_path,''),
             i.id,i.title,coalesce(w.citation_key,''),ch.page_start,
             ch.content,ch.section,e.vector FROM embedding e JOIN chunk ch ON ch.id=e.chunk_id
@@ -129,6 +129,7 @@ class Search:
             LEFT JOIN sync_file s ON s.item_id=i.id
             LEFT JOIN item_work a ON a.item_id=i.id AND a.relation='identifies'
             LEFT JOIN work w ON w.id=a.work_id WHERE e.model_id=? AND i.kind IN ('document','note')
+            AND i.archived_at IS NULL
             ORDER BY ch.id""",(MODEL_ID,)).fetchall()
         filtered=[r for r in rows if r[2]=='note' or r[1] is None or r[1]<=limits.get(r[0],len(r[8])+1)]
         self.rows=[r[4:] for r in filtered]

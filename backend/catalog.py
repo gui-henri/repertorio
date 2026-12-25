@@ -183,7 +183,7 @@ class Catalog(Library):
 
     def find(self,path):
         row = self.db.execute('''SELECT item_id,number FROM sync_file JOIN current_revision
-            USING(item_id) WHERE folder_id=? AND path_key=?''',(self.folder,validate_path(path))).fetchone()
+            USING(item_id) WHERE folder_id=? AND path_key=? AND active=1''',(self.folder,validate_path(path))).fetchone()
         if not row:
             raise ValueError('Item desconhecido: '+path)
         return row
@@ -201,7 +201,7 @@ class Catalog(Library):
         return self.db.execute('''SELECT s.relative_path,i.kind,r.number,i.title,
             coalesce(group_concat(w.citation_key,', '),'') FROM item i JOIN sync_file s ON s.item_id=i.id
             JOIN current_revision r ON i.id=r.item_id LEFT JOIN item_work a ON i.id=a.item_id
-            LEFT JOIN work w ON w.id=a.work_id WHERE s.folder_id=? GROUP BY i.id ORDER BY s.relative_path''',(self.folder,)).fetchall()
+            LEFT JOIN work w ON w.id=a.work_id WHERE s.folder_id=? AND i.archived_at IS NULL GROUP BY i.id ORDER BY s.relative_path''',(self.folder,)).fetchall()
 
     def export(self):
         (self.root/'referencias.bib').write_text('\n\n'.join(x[0] for x in self.db.execute(
