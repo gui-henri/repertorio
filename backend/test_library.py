@@ -75,6 +75,90 @@ class Tests(unittest.TestCase):
             with self.assertRaises(sqlite3.IntegrityError):
                 self.db.execute(sql)
 
+    def test_migration_v1_to_v2_preserves_data(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as old_tmp:
+            old_root = Path(old_tmp)
+            (old_root / 'objects').mkdir()
+            sql_v1 = Path(__file__).with_name('001.sql').read_text('utf-8')
+            conn = sqlite3.connect(old_root / 'library.db')
+            try:
+                conn.executescript(sql_v1)
+                data = b'# Nota antiga\nConteudo preservado na migracao.'
+                digest = checksum(data)
+                (old_root / 'objects' / digest).write_bytes(data)
+                with conn:
+                    conn.execute("INSERT INTO device(id,name) VALUES('d1','pc')")
+                    conn.execute("INSERT INTO folder(id,device_id,label) VALUES('f1','d1','estudos')")
+                    conn.execute("INSERT INTO item(id,kind,title) VALUES('i1','note','Nota antiga')")
+                    conn.execute("INSERT INTO sync_file(item_id,folder_id,relative_path,path_key) VALUES('i1','f1','notas/a.md','notas/a.md')")
+                    conn.execute("INSERT INTO object_store VALUES(?,?)", (digest, len(data)))
+                    rev = conn.execute("INSERT INTO revision(item_id,number,digest) VALUES('i1',1,?)", (digest,)).lastrowid
+                    conn.execute("INSERT INTO extraction(revision_id,status,text_content) VALUES(?,'ready',?)", (rev, data.decode('utf-8')))
+                    conn.execute("INSERT INTO chunk(revision_id,position,content) VALUES(?,0,?)", (rev, data.decode('utf-8')))
+                    conn.execute("INSERT INTO work(id,citation_key,entry_type,title,bibtex) VALUES('w1','ref1','misc','Obra','@misc{ref1}')")
+                    conn.execute("INSERT INTO item_work VALUES('i1','w1','related','')")
+                    conn.execute("INSERT INTO tag(id,name) VALUES(1,'migracao')")
+                    conn.execute("INSERT INTO item_tag VALUES('i1',1)")
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 1)
+            finally:
+                conn.close()
+
+            migrated = Library(old_root)
+            try:
+                self.assertEqual(migrated.db.execute('PRAGMA user_version').fetchone()[0], 2)
+                self.assertEqual(migrated.db.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+                self.assertEqual(migrated.db.execute('PRAGMA foreign_key_check').fetchall(), [])
+                self.assertEqual(migrated.read_version('i1', 1), data)
+                self.assertEqual(migrated.db.execute('SELECT active FROM sync_file WHERE item_id=?', ('i1',)).fetchone()[0], 1)
+                self.assertEqual(migrated.db.execute('SELECT archived_at FROM item WHERE id=?', ('i1',)).fetchone()[0], None)
+                self.assertEqual(migrated.db.execute('SELECT citation_key FROM item_work JOIN work ON work.id=work_id WHERE item_id=?', ('i1',)).fetchone()[0], 'ref1')
+                self.assertEqual(migrated.db.execute('SELECT name FROM item_tag JOIN tag ON tag.id=tag_id WHERE item_id=?', ('i1',)).fetchone()[0], 'migracao')
+                self.assertEqual(len(migrated.search('preservado')), 1)
+            finally:
+                migrated.db.close()
+
+    def test_move_archive_and_restore_library(self):
+        item_a, rev_a = self.send(b'conteudo unico', name='notas/orig.md')
+        self.db.execute("INSERT INTO work(id,citation_key,entry_type,title,bibtex) VALUES('w1','ref1','misc','Obra','@misc{ref1}')")
+        self.db.execute("INSERT INTO item_work VALUES(?,'w1','related','')", (item_a,))
+        self.db.execute("INSERT INTO tag(id,name) VALUES(1,'estudo')")
+        self.db.execute("INSERT INTO item_tag VALUES(?,1)", (item_a,))
+        self.db.commit()
+
+        # Mover mantém identidade, revisão, vínculos e busca
+        moved = self.lib.move_item(item_a, 'notas/sub/novo.md', folder_id=self.f)
+        self.assertEqual(moved['item_id'], item_a)
+        self.assertEqual(moved['relative_path'], 'notas/sub/novo.md')
+        self.assertEqual(self.lib.search('conteudo unico'), [(item_a, rev_a, 'conteudo unico')])
+        self.assertEqual(self.db.execute('SELECT work_id FROM item_work WHERE item_id=?', (item_a,)).fetchall(), [('w1',)])
+        self.assertEqual(self.db.execute('SELECT tag_id FROM item_tag WHERE item_id=?', (item_a,)).fetchall(), [(1,)])
+
+        # Arquivar oculta da busca e desativa sync_file, mas preserva histórico
+        self.assertTrue(self.lib.archive_item(item_a, folder_id=self.f))
+        self.assertEqual(self.db.execute('SELECT active FROM sync_file WHERE item_id=?', (item_a,)).fetchone()[0], 0)
+        self.assertEqual(self.lib.search('conteudo unico'), [])
+        self.assertEqual(len(self.lib.search('conteudo unico', include_archived=True)), 1)
+        self.assertEqual(self.lib.read_version(item_a, 1), b'conteudo unico')
+
+        # Novo item ativo pode ocupar o mesmo caminho após arquivamento
+        item_b, _ = self.send(b'novo conteudo no mesmo caminho', name='notas/sub/novo.md')
+        self.assertNotEqual(item_b, item_a)
+
+        # Restaurar item_a no mesmo caminho ocupado por item_b falha
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.lib.restore_item(item_a, folder_id=self.f)
+
+        # Restaurar em caminho livre reativa item_a na busca e nos vínculos
+        self.assertTrue(self.lib.restore_item(item_a, relative_path='notas/restaurada.md', folder_id=self.f))
+        self.assertEqual(self.db.execute('SELECT active FROM sync_file WHERE item_id=?', (item_a,)).fetchone()[0], 1)
+        self.assertEqual(self.lib.search('conteudo unico'), [(item_a, rev_a, 'conteudo unico')])
+
+        # Arquivar e reenviar mesmos bytes no mesmo caminho restaura automaticamente sem criar v2
+        self.assertTrue(self.lib.archive_item(item_a, folder_id=self.f))
+        self.assertEqual(self.send(b'conteudo unico', base=0, name='notas/restaurada.md'), (item_a, 1))
+        self.assertEqual(self.lib.search('conteudo unico'), [(item_a, 1, 'conteudo unico')])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -78,6 +78,26 @@ class WorkLinkRequest(BaseModel):
     citation_key: str = Field(min_length=1, max_length=200)
 
 
+class ItemMoveRequest(BaseModel):
+    relative_path: str = Field(min_length=1, max_length=512)
+    expected_sha256: Optional[str] = None
+
+
+class ItemRestoreRequest(BaseModel):
+    relative_path: Optional[str] = Field(default=None, max_length=512)
+
+
+class ReconcileFileEntry(BaseModel):
+    relative_path: str = Field(min_length=1, max_length=512)
+    sha256: str = Field(min_length=64, max_length=64)
+
+
+class FolderReconcileRequest(BaseModel):
+    files: list[ReconcileFileEntry] = Field(default_factory=list)
+    root_available: bool = True
+    allow_mass_archive: bool = False
+
+
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2000)
     mode: Literal['hybrid', 'paragraphs', 'semantic', 'rerank', 'refined', 'notes'] = 'hybrid'
@@ -293,6 +313,8 @@ def create_app(data_dir=None, models_dir=None, encoder=None, reranker=None,
         citation_key: Optional[str] = Query(default=None),
         tag: Optional[str] = Query(default=None),
         q: Optional[str] = Query(default=None),
+        include_archived: bool = Query(default=False),
+        archived_only: bool = Query(default=False),
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ):
@@ -302,6 +324,8 @@ def create_app(data_dir=None, models_dir=None, encoder=None, reranker=None,
             citation_key=citation_key,
             tag=tag,
             q=q,
+            include_archived=include_archived,
+            archived_only=archived_only,
             limit=limit,
             offset=offset,
         )
@@ -340,6 +364,49 @@ def create_app(data_dir=None, models_dir=None, encoder=None, reranker=None,
     @app.post('/v1/items/{item_id}/reindex', status_code=202)
     def reindex_item(item_id: str):
         return service.reindex_item(item_id=item_id)
+
+    def _check_item_auth(request: Request, item_id: str):
+        auth_device = request.state.auth_device
+        if auth_device is not None:
+            owner = service.get_item_folder_owner(item_id)
+            if owner is None or owner != auth_device['device_id']:
+                raise PermissionError('Item desconhecido ou não autorizado para este dispositivo.')
+
+    @app.post('/v1/items/{item_id}/move')
+    def move_item(item_id: str, payload: ItemMoveRequest, request: Request):
+        _check_item_auth(request, item_id)
+        return service.move_item(
+            item_id=item_id,
+            relative_path=payload.relative_path,
+            expected_sha256=payload.expected_sha256,
+        )
+
+    @app.post('/v1/items/{item_id}/archive')
+    def archive_item(item_id: str, request: Request):
+        _check_item_auth(request, item_id)
+        return service.archive_item(item_id=item_id)
+
+    @app.post('/v1/items/{item_id}/restore')
+    def restore_item(item_id: str, request: Request, payload: Optional[ItemRestoreRequest] = None):
+        _check_item_auth(request, item_id)
+        return service.restore_item(
+            item_id=item_id,
+            relative_path=payload.relative_path if payload else None,
+        )
+
+    @app.post('/v1/folders/{folder_id}/reconcile')
+    def reconcile_folder(folder_id: str, payload: FolderReconcileRequest, request: Request):
+        auth_device = request.state.auth_device
+        if auth_device is not None:
+            owner = service.get_folder_owner(folder_id)
+            if owner is None or owner != auth_device['device_id']:
+                raise PermissionError('Pasta desconhecida ou não autorizada para este dispositivo.')
+        return service.reconcile_folder(
+            folder_id=folder_id,
+            files=[entry.model_dump() for entry in payload.files],
+            root_available=payload.root_available,
+            allow_mass_archive=payload.allow_mass_archive,
+        )
 
     @app.post('/v1/search')
     def search(payload: SearchRequest):

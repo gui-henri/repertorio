@@ -98,14 +98,14 @@ def index_pdf_revision(data_dir, revision_id, get_encoder, models_dir=None,
         # Fase 1: claim rápido da revisão e verificação de integridade.
         lib = Library(root)
         try:
-            row = lib.db.execute("""SELECT r.item_id, r.number, r.digest, i.kind,
+            row = lib.db.execute("""SELECT r.item_id, r.number, r.digest, i.kind, i.archived_at,
                 (SELECT c.id FROM current_revision c WHERE c.item_id=r.item_id)
                 FROM revision r JOIN item i ON i.id=r.item_id
                 WHERE r.id=?""", (revision_id,)).fetchone()
             if not row:
                 return 'skipped'
-            item_id, number, digest, kind, current_rev_id = row
-            if kind != 'document':
+            item_id, number, digest, kind, archived_at, current_rev_id = row
+            if kind != 'document' or archived_at is not None:
                 return 'skipped'
             if current_rev_id != revision_id:
                 with lib.db:
@@ -287,15 +287,15 @@ def index_note_revision(data_dir, revision_id, get_encoder, model_lock=None):
     root = Path(data_dir)
     lib = Library(root)
     try:
-        row = lib.db.execute("""SELECT r.item_id, i.kind, x.text_content,
+        row = lib.db.execute("""SELECT r.item_id, i.kind, i.archived_at, x.text_content,
             (SELECT c.id FROM current_revision c WHERE c.item_id=r.item_id)
             FROM revision r JOIN item i ON i.id=r.item_id
             LEFT JOIN extraction x ON x.revision_id=r.id
             WHERE r.id=?""", (revision_id,)).fetchone()
         if not row:
             return 'skipped'
-        item_id, kind, text_content, current_rev_id = row
-        if kind != 'note':
+        item_id, kind, archived_at, text_content, current_rev_id = row
+        if kind != 'note' or archived_at is not None:
             return 'skipped'
         if current_rev_id != revision_id:
             return 'superseded'
@@ -388,7 +388,7 @@ class IndexingWorker:
                     FROM current_revision r
                     JOIN item i ON i.id=r.item_id
                     JOIN extraction x ON x.revision_id=r.id
-                    WHERE i.kind='document' AND x.status='pending'
+                    WHERE i.kind='document' AND i.archived_at IS NULL AND x.status='pending'
                     ORDER BY r.id ASC""").fetchall()
             ]
             pending_notes = []
@@ -397,7 +397,7 @@ class IndexingWorker:
                     rev_id for (rev_id,) in lib.db.execute("""SELECT r.id
                         FROM current_revision r
                         JOIN item i ON i.id=r.item_id
-                        WHERE i.kind='note' AND NOT EXISTS (
+                        WHERE i.kind='note' AND i.archived_at IS NULL AND NOT EXISTS (
                             SELECT 1 FROM embedding e JOIN chunk c ON c.id=e.chunk_id
                             WHERE c.revision_id=r.id AND e.model_id=?
                         )

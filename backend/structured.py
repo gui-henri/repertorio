@@ -164,7 +164,7 @@ class Refined:
             for item,title,key,digest in c.db.execute("""SELECT i.id,i.title,coalesce(w.citation_key,''),r.digest
                 FROM current_revision r JOIN item i ON r.item_id=i.id
                 LEFT JOIN item_work a ON a.item_id=i.id AND a.relation='identifies'
-                LEFT JOIN work w ON w.id=a.work_id WHERE i.kind='document' ORDER BY r.id"""):
+                LEFT JOIN work w ON w.id=a.work_id WHERE i.kind='document' AND i.archived_at IS NULL ORDER BY r.id"""):
                 passages=db.execute('''SELECT page,mode,heading,body,before_text,after_text,vector
                     FROM passages WHERE digest=? AND fmt=? ORDER BY pos''',(digest,FORMAT)).fetchall()
                 if not passages:raise ValueError('Atualize o índice por parágrafos com indexar.')
@@ -173,6 +173,7 @@ class Refined:
                     self.details.append((pg,mode,label,body,before,after))
                     vectors.append(np.frombuffer(vector,dtype='<f4'))
         finally:db.close()
+        if not vectors:raise ValueError('Nenhum documento ativo no índice por parágrafos.')
         self.matrix=np.stack(vectors)
         self.lexical=Lexical(self.rows)
 

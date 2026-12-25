@@ -168,6 +168,11 @@
         "category": "Repertório"
       },
       {
+        "command": "repertorio.restoreArchived",
+        "title": "Restaurar item arquivado",
+        "category": "Repertório"
+      },
+      {
         "command": "repertorio.lint",
         "title": "Revisar escrita científica",
         "category": "Repertório"

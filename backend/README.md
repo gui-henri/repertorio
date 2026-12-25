@@ -1,4 +1,4 @@
-# Biblioteca pessoal · esquema v1
+# Biblioteca pessoal · esquema v2
 
 A biblioteca é individual. Cada dispositivo pode cadastrar várias pastas. A pasta cadastrada recebe um identificador opaco e o cliente transmite apenas caminhos relativos. O identificador não é uma credencial.
 
@@ -23,14 +23,27 @@ python -B repertorio/backend/test_library.py -v
 python -B repertorio/backend/library.py "$HOME/repertorio-dados"
 ```
 
-O segundo comando cria ou reabre library.db e objects/. Não publica serviços. O esquema 001.sql só é aplicado a um banco vazio. Migrações posteriores devem preservar os arquivos e avançar user_version.
+O segundo comando cria ou reabre library.db e objects/. Não publica serviços. O esquema `001.sql` só é aplicado a um banco vazio e `002.sql` migra bancos v1 para v2 preservando histórico, objetos, vínculos e avançando `user_version`.
 
 ## Contrato da importação
 
 - register cria uma pasta em um dispositivo novo ou já cadastrado. ingest recebe pasta, nome relativo, bytes, SHA-256 e número da última revisão confirmada (zero para criação). O retorno contém o ID do item e a revisão que o cliente deve memorizar.
-- A mesma pasta e caminho normalizado identificam um item. Letras maiúsculas e minúsculas são equivalentes. Uma renomeação cria outro item. Conteúdo igual compartilha um objeto no disco. Exclusões locais não são propagadas.
-- Reenvios da versão atual conferem o objeto e devolvem a confirmação existente. Uma edição baseada em versão antiga é rejeitada. A resolução do conflito caberá ao cliente. Uma restauração usa read_version e um novo ingest com a revisão atual como base.
+- A mesma pasta e caminho normalizado identificam um item ativo. Letras maiúsculas e minúsculas são equivalentes. Conteúdo igual compartilha um objeto no disco.
+- A reconciliação (`POST /v1/folders/{folder_id}/reconcile`) preserva identidade, revisões e vínculos em movimentações/renomeações estritamente 1-para-1 por `(kind, sha256)` e em renomeações apenas de maiúsculas/minúsculas. Cópias ambíguas nunca são unidas automaticamente.
+- Arquivos ausentes são arquivados (`item.archived_at` preenchido, `sync_file.active=0`) sem apagar revisões ou vínculos, ficando ocultos por padrão em buscas, tags e listagens. A restauração pode ocorrer via `POST /v1/items/{item_id}/restore` (ou comando `Repertório: Restaurar item arquivado`) ou automaticamente quando o arquivo reaparece com mesmo conteúdo. Pastas desconectadas, trocadas ou com remoção em massa bloqueiam arquivamento em massa.
+- Reenvios da versão atual conferem o objeto e devolvem a confirmação existente. Uma edição baseada em versão antiga é rejeitada. A resolução do conflito caberá ao cliente. Uma restauração de revisão usa read_version e um novo ingest com a revisão atual como base.
 - O arquivo local é a origem da edição. No servidor, cada revisão aponta para bytes imutáveis em objects/. A escrita do objeto antecede o commit. Uma falha pode deixar um objeto órfão. Faça backup do banco e dos objetos juntos com as escritas pausadas.
 - A busca de frase usa FTS5 na última versão. Por enquanto cada nota tem um único fragmento. PDF e BibTeX entram como pendentes. work guarda entradas bibliográficas individuais após tratamento futuro. Vetores ficam reservados como float32, sem índice vetorial nesta etapa.
 - O limite inicial por arquivo é 32 MiB. A verificação básica de tipo não valida PDFs completos ou a sintaxe BibTeX. Antes de expor a API faltam autenticação, TLS, limites de requisição antes da leitura, validação e isolamento do processamento. O diretório de dados deve ser administrado exclusivamente pelo serviço.
-- O backend ainda não é chamado pela extensão nem pelo protótipo anterior. A entrada web futura pode cadastrar itens sem sync_file.
+- O backend é consumido pela extensão do VS Code, pelo sincronizador local e pela interface web. A entrada web pode cadastrar itens em uma pasta separada (`web-upload`).
+
+## Como reproduzir a reconciliação (testes de regressão)
+
+Execute os testes automatizados com dados sintéticos em diretórios temporários:
+
+```bash
+.venv/bin/python -B -X utf8 -m unittest backend.test_library backend.test_api backend.test_security_sync -v
+PATH="$PWD/.venv/bin:$PATH" REPERTORIO_TEST_PYTHON="$PWD/.venv/bin/python" node --test extensao/test_extension.js
+```
+
+Os testes cobrem migração v1 → v2 (`002.sql`), mover/renomear preservando identidade/versões/vínculos, rejeição de cópias ambíguas, arquivamento ocultando da busca sem apagar histórico, restauração manual e automática, isolamento por dispositivo e bloqueio de arquivamento em massa em pastas desconectadas ou esvaziadas.
