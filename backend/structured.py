@@ -121,19 +121,30 @@ def expanded(b):
     return '\n\n'.join(v for v in (b[4],b[3],b[5]) if v)
 
 
+def _normalize_text(text):
+    return ' '.join((text or '').casefold().split())
+
+
 def choose(rows,order,k):
     counts=Counter()
     seen=set()
+    seen_global=set()
+    picked=0
     for idx in order:
         item,_,_,pg,body,*_=rows[idx]
         page=item,pg
-        normalized=' '.join(body.casefold().split())
+        normalized=_normalize_text(body)
         if counts[page]>=2 or (item,normalized) in seen:
+            continue
+        if len(normalized)>=24 and normalized in seen_global:
             continue
         counts[page]+=1
         seen.add((item,normalized))
+        if len(normalized)>=24:
+            seen_global.add(normalized)
+        picked+=1
         yield idx
-        if len(seen)>=k:break
+        if picked>=k:break
 
 
 def insufficient(logits):
@@ -156,58 +167,111 @@ class Refined:
         self.models_dir=models_dir
         self.rows=[]
         self.details=[]
+        self.meta=[]
+        self.row_keys=[]
         vectors=[]
         source=c.root/'structured.db'
         if not source.is_file():raise ValueError('Execute indexar para preparar o índice por parágrafos.')
+        keys_by_item={}
+        for item_id, cite_key in c.db.execute("""SELECT a.item_id, w.citation_key
+            FROM item_work a JOIN work w ON w.id=a.work_id
+            ORDER BY CASE WHEN a.relation='identifies' THEN 0 ELSE 1 END, w.citation_key"""):
+            keys_by_item.setdefault(item_id, []).append(cite_key)
+        paths_by_item=dict(c.db.execute('SELECT item_id, relative_path FROM sync_file').fetchall())
+        doc_count=0
         db=sqlite3.connect(source)
         try:
-            for item,title,key,digest in c.db.execute("""SELECT i.id,i.title,coalesce(w.citation_key,''),r.digest
+            for item,title,digest in c.db.execute("""SELECT i.id,i.title,r.digest
                 FROM current_revision r JOIN item i ON r.item_id=i.id
-                LEFT JOIN item_work a ON a.item_id=i.id AND a.relation='identifies'
-                LEFT JOIN work w ON w.id=a.work_id WHERE i.kind='document' AND i.archived_at IS NULL ORDER BY r.id"""):
+                WHERE i.kind='document' AND i.archived_at IS NULL ORDER BY r.id"""):
                 passages=db.execute('''SELECT page,mode,heading,body,before_text,after_text,vector
                     FROM passages WHERE digest=? AND fmt=? ORDER BY pos''',(digest,FORMAT)).fetchall()
                 if not passages:raise ValueError('Atualize o índice por parágrafos com indexar.')
+                item_keys=keys_by_item.get(item,[])
+                primary_key=item_keys[0] if item_keys else ''
+                key_set=frozenset(item_keys)
+                rel_path=paths_by_item.get(item,'')
                 for pg,mode,label,body,before,after,vector in passages:
-                    self.rows.append((item,title,key,pg,body,mode))
+                    self.rows.append((item,title,primary_key,pg,body,mode))
                     self.details.append((pg,mode,label,body,before,after))
+                    self.meta.append(('document',rel_path))
+                    self.row_keys.append(key_set)
                     vectors.append(np.frombuffer(vector,dtype='<f4'))
+                    doc_count+=1
         finally:db.close()
-        if not vectors:raise ValueError('Nenhum documento ativo no índice por parágrafos.')
+        if not doc_count:raise ValueError('Nenhum documento ativo no índice por parágrafos.')
+        for item,title,content,section,vector in c.db.execute("""SELECT i.id,i.title,
+            ch.content,coalesce(ch.section,''),e.vector
+            FROM embedding e JOIN chunk ch ON ch.id=e.chunk_id
+            JOIN current_revision r ON r.id=ch.revision_id
+            JOIN item i ON i.id=r.item_id
+            WHERE e.model_id=? AND i.kind='note' AND i.archived_at IS NULL
+            ORDER BY ch.id""",(MODEL_ID,)):
+            item_keys=keys_by_item.get(item,[])
+            primary_key=item_keys[0] if item_keys else ''
+            self.rows.append((item,title,primary_key,None,content,'nota'))
+            self.details.append((None,'nota',section,content,'',''))
+            self.meta.append(('note',paths_by_item.get(item,'')))
+            self.row_keys.append(frozenset(item_keys))
+            vectors.append(np.frombuffer(vector,dtype='<f4'))
         self.matrix=np.stack(vectors)
         self.lexical=Lexical(self.rows)
 
-    def find(self,engine,q,k,key,use_reranker=True):
+    def _passage_text(self,idx):
+        kind=self.meta[idx][0]
+        if kind=='note':
+            label=self.details[idx][2]
+            body=self.details[idx][3]
+            return f'{label}\n{body}'.strip() if label else body
+        return expanded(self.details[idx])
+
+    def _format_hit(self,idx,sim,rrf,hybrid_chunk_rank,logit=None,insufficient_flag=False):
+        item,title,cite,page,body,mode=self.rows[idx]
+        kind,rel_path=self.meta[idx]
+        _,_,label,_,prev,after=self.details[idx]
+        hit=dict(item=item,title=title,key=cite,page=page,mode=mode,section=label,
+            kind=kind,relative_path=rel_path,score=float(sim[idx]),rrf=rrf[idx],
+            hybrid_chunk_rank=hybrid_chunk_rank,insufficient=insufficient_flag)
+        if kind=='note':
+            hit['text']=body
+        else:
+            hit.update(text=expanded(self.details[idx]),core=body,before=prev,after=after)
+        if logit is not None:
+            hit['logit']=logit
+        return hit
+
+    def find(self,engine,q,k,key=None,use_reranker=True,scope='all',allowed_items=None):
         from hybrid import fuse
         from reranker import Reranker,POOL
+        if not q or not q.strip():
+            return []
         sim=self.matrix@engine.encoder.encode([q.strip()],'query')[0]
-        order=[int(i) for i in np.argsort(-sim) if not key or self.rows[i][2]==key]
+        def eligible(i):
+            kind=self.meta[i][0]
+            if scope=='documents' and kind!='document':
+                return False
+            if scope=='notes' and kind!='note':
+                return False
+            if allowed_items is not None and self.rows[i][0] not in allowed_items:
+                return False
+            if key and key not in self.row_keys[i]:
+                return False
+            return True
+        order=[int(i) for i in np.argsort(-sim) if eligible(i)]
         if not order:return []
         valid=set(order)
         order,rrf,_=fuse(order,[i for i in self.lexical.rank(q) if i in valid])
         can_rerank = use_reranker and (engine.reranker is not None or reranker_available(self.models_dir))
         if not can_rerank:
-            result=[]
-            for rank_pos, j in enumerate(choose(self.rows, order, k), 1):
-                item,title,cite,page,body,mode=self.rows[j]
-                _,_,label,_,prev,after=self.details[j]
-                result.append(dict(item=item,title=title,key=cite,page=page,text=expanded(self.details[j]),
-                    mode=mode,core=body,before=prev,after=after,section=label,
-                    score=float(sim[j]),rrf=rrf[j],hybrid_chunk_rank=rank_pos,insufficient=False))
-            return result
-        pool=order[:POOL]
-        if len(list(choose(self.rows,pool,k)))<k:
-            pool.extend(i for i in list(choose(self.rows,order,k)) if i not in pool)
+            return [self._format_hit(j,sim,rrf,rank_pos)
+                    for rank_pos,j in enumerate(choose(self.rows,order,k),1)]
+        pool=list(choose(self.rows,order,max(POOL,k)))
         if engine.reranker is None:engine.reranker=Reranker(self.models_dir)
-        contents={i:expanded(self.details[i]) for i in pool}
+        contents={i:self._passage_text(i) for i in pool}
         logits=dict(zip(pool,engine.reranker.score(q,list(contents.values())),strict=True))
-        result=[]
-        for j in choose(self.rows,sorted(pool,key=logits.get,reverse=True),k):
-            item,title,cite,page,body,mode=self.rows[j]
-            _,_,label,_,prev,after=self.details[j]
-            result.append(dict(item=item,title=title,key=cite,page=page,text=contents[j],
-                mode=mode,core=body,before=prev,after=after,section=label,
-                score=float(sim[j]),rrf=rrf[j],logit=logits[j],hybrid_chunk_rank=order.index(j)+1))
+        hyb_rank={idx:r for r,idx in enumerate(order,1)}
+        result=[self._format_hit(j,sim,rrf,hyb_rank[j],logit=logits[j])
+                for j in choose(self.rows,sorted(pool,key=logits.get,reverse=True),k)]
         warning=insufficient([h['logit'] for h in result])
         for h in result:h['insufficient']=warning
         return result

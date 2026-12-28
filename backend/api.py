@@ -103,6 +103,9 @@ class SearchRequest(BaseModel):
     mode: Literal['hybrid', 'paragraphs', 'semantic', 'rerank', 'refined', 'notes'] = 'hybrid'
     scope: Literal['all', 'documents', 'notes'] = 'all'
     tag: Optional[str] = None
+    tags: Optional[list[str]] = None
+    author: Optional[str] = None
+    year: Optional[int] = Field(default=None, ge=1, le=9999)
     citation_key: Optional[str] = None
     doi: Optional[str] = None
     limit: int = Field(default=5, ge=1, le=20)
@@ -415,6 +418,9 @@ def create_app(data_dir=None, models_dir=None, encoder=None, reranker=None,
             mode=payload.mode,
             scope=payload.scope,
             tag=payload.tag,
+            tags=payload.tags,
+            author=payload.author,
+            year=payload.year,
             citation_key=payload.citation_key,
             doi=payload.doi,
             limit=payload.limit,

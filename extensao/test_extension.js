@@ -493,6 +493,52 @@ describe('apiClient.js + sync.js integration tests against live uvicorn', () => 
     assert.match(extSrc, /folder_id === restored\.folder_id/);
     assert.match(extSrc, /isInsideOrEqual\(resolvedRoot, dest\)/);
   });
+
+  it('forwards tags, author, year, scope and citationKey filters in search()', async () => {
+    const tokenOut2 = execFileSync(
+      PYTHON,
+      ['-B', '-X', 'utf8', path.join(REPO_ROOT, 'backend', 'tokens.py'), '--data', dataDir, 'criar', 'vscode-search'],
+      { encoding: 'utf8' },
+    );
+    const issued2 = JSON.parse(tokenOut2.slice(tokenOut2.indexOf('{'), tokenOut2.lastIndexOf('}') + 1));
+    const client = new RepertorioClient({ baseUrl, getToken: async () => issued2.token });
+    const folder = await client.registerFolder('vscode-search', 'filtros');
+
+    await client.importFile({
+      folderId: folder.folder_id,
+      relativePath: 'referencias/filtros.bib',
+      bytes: Buffer.from('@article{dias2023,title={Latencia Urbana},author={Marina Dias},year=2023,doi={10.1/dias2023}}', 'utf8'),
+      baseVersion: 0,
+    });
+    const noteMatch = await client.importFile({
+      folderId: folder.folder_id,
+      relativePath: 'notas/match.md',
+      bytes: Buffer.from('---\ntags: [mestrado, redes]\n---\n\n# Match\n\nAnalise de latencia urbana.\n', 'utf8'),
+      baseVersion: 0,
+      citationKeys: ['dias2023'],
+    });
+    await client.importFile({
+      folderId: folder.folder_id,
+      relativePath: 'notas/other.md',
+      bytes: Buffer.from('---\ntags: [geral]\n---\n\n# Outra\n\nAnalise de latencia urbana.\n', 'utf8'),
+      baseVersion: 0,
+    });
+
+    const resp = await client.search({
+      query: 'latencia urbana',
+      mode: 'notes',
+      scope: 'notes',
+      tags: ['mestrado', 'redes'],
+      author: 'Marina Dias',
+      year: 2023,
+      citationKey: 'dias2023',
+      limit: 5,
+    });
+    assert.deepEqual(resp.tags, ['mestrado', 'redes']);
+    assert.equal(resp.author, 'Marina Dias');
+    assert.equal(resp.year, 2023);
+    assert.deepEqual(resp.results.map(r => r.item_id), [noteMatch.item_id]);
+  });
 });
 
 describe('LocalEngine automatic lifecycle tests', () => {

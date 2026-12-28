@@ -191,9 +191,12 @@ class RepertorioClient {
     return this._request('/v1/imports', { method: 'POST', body, contentType });
   }
 
-  search({ query, mode = 'hybrid', scope = 'all', tag = undefined, citationKey = undefined, doi = undefined, limit = 5 }) {
+  search({ query, mode = 'hybrid', scope = 'all', tag = undefined, tags = undefined, author = undefined, year = undefined, citationKey = undefined, doi = undefined, limit = 5 }) {
     const payload = { query, mode, scope, limit };
     if (tag) payload.tag = tag;
+    if (Array.isArray(tags) && tags.length) payload.tags = tags;
+    if (author) payload.author = author;
+    if (year !== undefined && year !== null && year !== '') payload.year = Number(year);
     if (citationKey) payload.citation_key = citationKey;
     if (doi) payload.doi = doi;
     return this._request('/v1/search', { method: 'POST', json: payload });

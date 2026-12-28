@@ -407,7 +407,7 @@ class ReliabilityTests(unittest.TestCase):
 
     def test_restart_recovers_pending_and_working_revisions(self):
         def extractor(_src, _cache, _models):
-            return [(1, 'texto', 'Gamma vehicular scheduling recovered after server restart.')]
+            return [(1, 'texto', f'Gamma vehicular scheduling recovered after server restart ({_src.name[:8]}).')]
 
         # Primeiro ciclo sem worker: deixa revisão pendente e outra simulada como 'working'
         app1 = create_app(data_dir=self.data_dir, encoder=DummyEncoder(), auto_worker=False)

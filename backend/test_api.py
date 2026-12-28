@@ -772,5 +772,424 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.get('/v1/items', params={'archived_only': True}).json()['total'], 5)
 
 
+class JointRankingTests(unittest.TestCase):
+    """Testes de regressão da Issue #4: classificação conjunta notas+PDFs, filtros pré-corte e dedup."""
+
+    def _make_vector(self, weights):
+        vec = np.zeros(DIM, dtype='<f4')
+        for idx, val in weights.items():
+            vec[idx] = float(val)
+        norm = np.linalg.norm(vec)
+        if norm > 0:
+            vec /= norm
+        return vec
+
+    def _build_env(self, with_reranker=True):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        data_dir = root / 'data'
+        empty_models = root / 'no_models'
+        empty_models.mkdir()
+        make_vec = self._make_vector
+
+        class QueryEncoder:
+            def encode(self, texts, prefix):
+                return np.stack([make_vec({0: 1.0}) for _ in texts])
+
+        class ContentReranker:
+            def score(self, query, texts):
+                out = []
+                for t in texts:
+                    low = t.casefold()
+                    if 'evidencia direta alvo' in low:
+                        out.append(4.5)
+                    elif 'apoio forte pdf' in low:
+                        m = next((i for i in range(1, 10) if f'pdf-{i}' in low), 0)
+                        out.append(4.0 - m * 0.1)
+                    elif 'tangencial' in low:
+                        out.append(-0.4)
+                    elif 'fora do filtro' in low:
+                        out.append(6.0)
+                    elif 'dentro do filtro' in low:
+                        out.append(1.8)
+                    else:
+                        out.append(0.2)
+                return out
+
+        app = create_app(
+            data_dir=data_dir,
+            models_dir=empty_models,
+            encoder=QueryEncoder(),
+            reranker=ContentReranker() if with_reranker else None,
+            auto_worker=False,
+        )
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        folder_id = client.post('/v1/folders', json={'device_name': 'pc', 'label': 'joint'}).json()['folder_id']
+        return client, data_dir, folder_id
+
+    def _upload(self, client, folder_id, rel_path, content, citation_keys=None):
+        data = {
+            'folder_id': folder_id,
+            'relative_path': rel_path,
+            'sha256': checksum(content),
+            'base_version': '0',
+        }
+        if citation_keys:
+            data['citation_keys'] = list(citation_keys)
+        resp = client.post(
+            '/v1/imports',
+            data=data,
+            files={'file': (Path(rel_path).name, content, 'application/octet-stream')},
+        )
+        self.assertEqual(resp.status_code, 201, resp.text)
+        return resp.json()
+
+    def _index_pdf(self, data_dir, item_id, digest, passages):
+        lib = Library(data_dir)
+        try:
+            rev_id = lib.db.execute(
+                'SELECT id FROM current_revision WHERE item_id=?', (item_id,)
+            ).fetchone()[0]
+            with lib.db:
+                lib.db.execute('INSERT OR IGNORE INTO embedding_model VALUES(?,?,?,?)',
+                               (MODEL_ID, 'fixture', '1', DIM))
+                for idx, (page, heading, body, vec) in enumerate(passages):
+                    cid = lib.db.execute(
+                        '''INSERT INTO chunk(revision_id,position,content,section,page_start,page_end)
+                        VALUES(?,?,?,?,?,?)''',
+                        (rev_id, idx, body, 'texto', page, page),
+                    ).lastrowid
+                    lib.db.execute('INSERT INTO embedding VALUES(?,?,?,?)',
+                                   (cid, MODEL_ID, DIM, vec.tobytes()))
+                lib.db.execute(
+                    "UPDATE extraction SET text_content='body text', status='ready' WHERE revision_id=?",
+                    (rev_id,),
+                )
+        finally:
+            lib.db.close()
+
+        sdb = sqlite3.connect(data_dir / 'structured.db')
+        try:
+            with sdb:
+                sdb.execute('''CREATE TABLE IF NOT EXISTS passages(
+                    digest TEXT, fmt TEXT, pos INTEGER, page INTEGER, mode TEXT, heading TEXT,
+                    body TEXT, before_text TEXT, after_text TEXT, vector BLOB,
+                    PRIMARY KEY(digest,fmt,pos))''')
+                for idx, (page, heading, body, vec) in enumerate(passages):
+                    sdb.execute(
+                        'INSERT INTO passages VALUES(?,?,?,?,?,?,?,?,?,?)',
+                        (digest, FORMAT, idx, page, 'texto', heading, body, '', '', vec.tobytes()),
+                    )
+        finally:
+            sdb.close()
+
+    def _index_note(self, data_dir, item_id, content, vec, section='Resumo'):
+        lib = Library(data_dir)
+        try:
+            rev_id = lib.db.execute(
+                'SELECT id FROM current_revision WHERE item_id=?', (item_id,)
+            ).fetchone()[0]
+            with lib.db:
+                lib.db.execute('INSERT OR IGNORE INTO embedding_model VALUES(?,?,?,?)',
+                               (MODEL_ID, 'fixture', '1', DIM))
+                lib.db.execute('DELETE FROM chunk WHERE revision_id=?', (rev_id,))
+                cid = lib.db.execute(
+                    'INSERT INTO chunk(revision_id,position,content,section) VALUES(?,?,?,?)',
+                    (rev_id, 0, content, section),
+                ).lastrowid
+                lib.db.execute('INSERT INTO embedding VALUES(?,?,?,?)',
+                               (cid, MODEL_ID, DIM, vec.tobytes()))
+                lib.db.execute(
+                    "UPDATE extraction SET status='ready', error=NULL WHERE revision_id=?",
+                    (rev_id,),
+                )
+        finally:
+            lib.db.close()
+
+    def test_joint_ranking_note_beats_five_tangential_pdfs(self):
+        for with_reranker in (True, False):
+            client, data_dir, folder_id = self._build_env(with_reranker=with_reranker)
+            bib = (
+                '@article{silva2024, title={Base Tangencial}, author={Ana Silva}, year=2024, doi={10.1/silva}}\n'
+            ).encode('utf-8')
+            self._upload(client, folder_id, 'referencias/base.bib', bib)
+
+            for i in range(1, 6):
+                pdf = self._upload(client, folder_id, f'artigos/tangencial_{i}.pdf',
+                                   f'%PDF-1.4 tangential {i}'.encode('utf-8'), citation_keys=['silva2024'])
+                vec = self._make_vector({0: 0.45 - i * 0.02, i: 0.9})
+                text = f'Discussao tangencial sobre protocolos de rede numero {i} sem resposta direta.'
+                self._index_pdf(data_dir, pdf['item_id'], pdf['sha256'], [(1, '1. Contexto', text, vec)])
+
+            note_text = 'Evidencia direta alvo: balanceamento de carga reduz latencia de cauda em 40%.'
+            note_md = f'---\ntags: [prioridade]\n---\n\n# Nota Direta\n\n{note_text}\n'.encode('utf-8')
+            note = self._upload(client, folder_id, 'notas/direta.md', note_md)
+            self._index_note(data_dir, note['item_id'], note_text, self._make_vector({0: 0.98, 10: 0.1}))
+
+            modes = ('refined', 'paragraphs', 'hybrid', 'rerank', 'semantic') if with_reranker else ('refined', 'paragraphs', 'hybrid')
+            for mode in modes:
+                resp = client.post('/v1/search', json={
+                    'query': 'balanceamento de carga latencia de cauda',
+                    'mode': mode,
+                    'scope': 'all',
+                    'limit': 5,
+                })
+                self.assertEqual(resp.status_code, 200, (with_reranker, mode, resp.text))
+                results = resp.json()['results']
+                self.assertEqual(len(results), 5)
+                self.assertEqual(results[0]['kind'], 'note', (with_reranker, mode, results))
+                self.assertEqual(results[0]['item_id'], note['item_id'])
+                self.assertIsNone(results[0]['context'])
+                if mode == 'refined' and with_reranker:
+                    self.assertGreater(results[0]['logit'], results[1]['logit'])
+
+    def test_joint_ranking_five_relevant_pdfs_beat_tangential_note(self):
+        for with_reranker in (True, False):
+            client, data_dir, folder_id = self._build_env(with_reranker=with_reranker)
+            bib = (
+                '@article{souza2025, title={Estudo Relevante}, author={Bruno Souza}, year=2025, doi={10.1/souza}}\n'
+            ).encode('utf-8')
+            self._upload(client, folder_id, 'referencias/base.bib', bib)
+
+            pdf_ids = set()
+            for i in range(1, 6):
+                pdf = self._upload(client, folder_id, f'artigos/relevante_{i}.pdf',
+                                   f'%PDF-1.4 relevant {i}'.encode('utf-8'), citation_keys=['souza2025'])
+                pdf_ids.add(pdf['item_id'])
+                vec = self._make_vector({0: 0.97 - i * 0.01, i: 0.2})
+                text = f'Apoio forte pdf-{i}: balanceamento de carga reduz latencia de cauda em cenarios reais.'
+                self._index_pdf(data_dir, pdf['item_id'], pdf['sha256'], [(1, '2. Resultados', text, vec)])
+
+            note_text = 'Anotacao tangencial apenas listando siglas antigas sem avaliar latencia.'
+            note = self._upload(client, folder_id, 'notas/tangencial.md',
+                                f'# Nota Tangencial\n\n{note_text}\n'.encode('utf-8'))
+            self._index_note(data_dir, note['item_id'], note_text, self._make_vector({0: 0.25, 10: 0.96}))
+
+            modes = ('refined', 'paragraphs', 'hybrid', 'rerank', 'semantic') if with_reranker else ('refined', 'paragraphs', 'hybrid')
+            for mode in modes:
+                resp = client.post('/v1/search', json={
+                    'query': 'balanceamento de carga latencia de cauda',
+                    'mode': mode,
+                    'scope': 'all',
+                    'limit': 5,
+                })
+                self.assertEqual(resp.status_code, 200, (with_reranker, mode, resp.text))
+                results = resp.json()['results']
+                self.assertEqual(len(results), 5)
+                self.assertTrue(all(r['kind'] == 'document' for r in results), (with_reranker, mode, results))
+                self.assertEqual({r['item_id'] for r in results}, pdf_ids)
+
+    def test_filters_apply_before_limit_and_respect_scope_author_year_work_tags(self):
+        client, data_dir, folder_id = self._build_env(with_reranker=True)
+        bib = (
+            '@article{mendes2022, title={Obra Antiga}, author={{João} Mendes}, year=2022, doi={10.1/mendes2022}}\n'
+            '@article{costa2025, title={Obra Nova}, author={{Clarice} Costa and Pedro Lima}, year=2025, doi={10.1/costa2025}}\n'
+        ).encode('utf-8')
+        self._upload(client, folder_id, 'referencias/obras.bib', bib)
+
+        # 6 PDFs muito bem ranqueados fora do filtro (costa2025 / 2025)
+        for i in range(1, 7):
+            pdf = self._upload(client, folder_id, f'artigos/fora_{i}.pdf',
+                               f'%PDF-1.4 fora {i}'.encode('utf-8'), citation_keys=['costa2025'])
+            vec = self._make_vector({0: 0.99 - i * 0.005, i: 0.05})
+            text = f'Fora do filtro: balanceamento de carga com resultado alto numero {i}.'
+            self._index_pdf(data_dir, pdf['item_id'], pdf['sha256'], [(1, 'Resultados', text, vec)])
+
+        # 1 PDF e 1 nota dentro do filtro (mendes2022 / 2022) — nota vinculada às 2 obras
+        target_pdf = self._upload(client, folder_id, 'artigos/alvo.pdf',
+                                  b'%PDF-1.4 alvo mendes', citation_keys=['mendes2022'])
+        self._index_pdf(
+            data_dir, target_pdf['item_id'], target_pdf['sha256'],
+            [(1, 'Secao Alvo', 'Dentro do filtro: balanceamento de carga em artigo de 2022.',
+              self._make_vector({0: 0.55, 11: 0.8}))],
+        )
+
+        target_note_text = 'Dentro do filtro: balanceamento de carga resumido com duas tags.'
+        target_note = self._upload(
+            client, folder_id, 'notas/alvo.md',
+            f'---\ntags: [mestrado, sistemas]\n---\n\n# Nota Alvo\n\n{target_note_text}\n'.encode('utf-8'),
+            citation_keys=['costa2025', 'mendes2022'],
+        )
+        self._index_note(data_dir, target_note['item_id'], target_note_text,
+                         self._make_vector({0: 0.52, 12: 0.8}))
+
+        # Sem filtro: os 3 primeiros são todos PDFs "fora do filtro"
+        unfiltered = client.post('/v1/search', json={
+            'query': 'balanceamento de carga',
+            'mode': 'refined',
+            'scope': 'all',
+            'limit': 3,
+        }).json()['results']
+        self.assertEqual(len(unfiltered), 3)
+        self.assertTrue(all(r['citation_key'] == 'costa2025' for r in unfiltered))
+
+        # Filtro por author (sem acento e com chaves BibTeX no .bib) + year encontra PDF e nota vinculada
+        for mode in ('refined', 'paragraphs', 'hybrid', 'rerank', 'semantic'):
+            by_author_year = client.post('/v1/search', json={
+                'query': 'balanceamento de carga',
+                'mode': mode,
+                'scope': 'all',
+                'author': 'joao mendes',
+                'year': 2022,
+                'limit': 3,
+            }).json()['results']
+            self.assertEqual({r['item_id'] for r in by_author_year},
+                             {target_pdf['item_id'], target_note['item_id']}, (mode, by_author_year))
+            note_hit = next(r for r in by_author_year if r['item_id'] == target_note['item_id'])
+            self.assertEqual(note_hit['citation_key'], 'mendes2022')
+            self.assertEqual(note_hit['doi'], '10.1/mendes2022')
+
+        # Filtro por múltiplas tags (AND) antes do limite
+        for mode in ('refined', 'paragraphs', 'hybrid', 'rerank', 'semantic', 'notes'):
+            by_tags = client.post('/v1/search', json={
+                'query': 'balanceamento de carga',
+                'mode': mode,
+                'scope': 'all',
+                'tags': ['#Mestrado', 'sistemas'],
+                'limit': 3,
+            }).json()['results']
+            self.assertEqual([r['item_id'] for r in by_tags], [target_note['item_id']], (mode, by_tags))
+
+        # Filtro por DOI + scope='notes' encontra apenas a nota e expõe o DOI correto
+        by_doi_note = client.post('/v1/search', json={
+            'query': 'balanceamento de carga',
+            'mode': 'refined',
+            'scope': 'notes',
+            'doi': '10.1/MENDES2022',
+            'limit': 3,
+        }).json()['results']
+        self.assertEqual([r['item_id'] for r in by_doi_note], [target_note['item_id']])
+        self.assertEqual(by_doi_note[0]['citation_key'], 'mendes2022')
+
+        # Filtro combinado incompatível retorna vazio
+        empty = client.post('/v1/search', json={
+            'query': 'balanceamento de carga',
+            'mode': 'refined',
+            'scope': 'documents',
+            'tags': ['mestrado'],
+            'limit': 3,
+        }).json()['results']
+        self.assertEqual(empty, [])
+
+    def test_fts_notes_filter_runs_before_sql_limit(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        empty_models = root / 'no_models'
+        empty_models.mkdir()
+        app = create_app(data_dir=root / 'data', models_dir=empty_models, encoder=None, auto_worker=False)
+        with TestClient(app) as client:
+            folder_id = client.post('/v1/folders', json={'device_name': 'pc', 'label': 'fts'}).json()['folder_id']
+            # 35 notas com alta repetição do termo sem a tag alvo
+            for i in range(35):
+                content = (
+                    f'---\ntags: [geral]\n---\n\n# Nota Geral {i}\n\n'
+                    'latencia latencia latencia latencia latencia em sistema comum.\n'
+                ).encode('utf-8')
+                self._upload(client, folder_id, f'notas/geral_{i:02d}.md', content)
+
+            # 1 nota com a tag alvo e menos repetições
+            alvo = self._upload(
+                client, folder_id, 'notas/especial.md',
+                '---\ntags: [alvo, pesquisa]\n---\n\n# Nota Especial\n\nAnalise de latencia.\n'.encode('utf-8'),
+            )
+            res = client.post('/v1/search', json={
+                'query': 'latencia',
+                'mode': 'notes',
+                'tags': ['alvo', 'pesquisa'],
+                'limit': 3,
+            })
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertEqual([r['item_id'] for r in res.json()['results']], [alvo['item_id']])
+
+    def test_search_reduces_cross_item_duplicates(self):
+        client, data_dir, folder_id = self._build_env(with_reranker=True)
+        dup_text = 'Evidencia direta alvo: este trecho longo aparece duplicado exatamente em dois arquivos distintos.'
+        unique_text = 'Apoio forte pdf-1: este outro trecho traz evidencia complementar totalmente distinta.'
+
+        pdf_a = self._upload(client, folder_id, 'artigos/copia_a.pdf', b'%PDF-1.4 copia a')
+        pdf_b = self._upload(client, folder_id, 'artigos/copia_b.pdf', b'%PDF-1.4 copia b')
+        pdf_c = self._upload(client, folder_id, 'artigos/unico.pdf', b'%PDF-1.4 unico')
+        self._index_pdf(data_dir, pdf_a['item_id'], pdf_a['sha256'],
+                        [(1, 'Intro', dup_text, self._make_vector({0: 0.99}))])
+        self._index_pdf(data_dir, pdf_b['item_id'], pdf_b['sha256'],
+                        [(1, 'Intro', '  ' + dup_text.upper() + '  ', self._make_vector({0: 0.98}))])
+        self._index_pdf(data_dir, pdf_c['item_id'], pdf_c['sha256'],
+                        [(1, 'Intro', unique_text, self._make_vector({0: 0.90}))])
+
+        note_dup = self._upload(client, folder_id, 'notas/copia.md',
+                                f'# Copia Nota\n\n{dup_text}\n'.encode('utf-8'))
+        self._index_note(data_dir, note_dup['item_id'], dup_text, self._make_vector({0: 0.97}))
+
+        for mode in ('refined', 'paragraphs', 'hybrid', 'rerank', 'semantic'):
+            results = client.post('/v1/search', json={
+                'query': 'trecho evidencia complementar',
+                'mode': mode,
+                'scope': 'all',
+                'limit': 5,
+            }).json()['results']
+            normalized_texts = [' '.join(r['text'].casefold().split()) for r in results]
+            self.assertEqual(len(normalized_texts), len(set(normalized_texts)), (mode, results))
+            self.assertEqual(len(results), 2, (mode, results))
+
+    def test_rerank_pool_not_wasted_on_cross_item_duplicates_and_bibtex_author(self):
+        client, data_dir, folder_id = self._build_env(with_reranker=True)
+        dup_text = 'Tangencial: este trecho repetido ocupa varias posicoes antes de unicos no ranking.'
+        for i in range(26):
+            pdf = self._upload(client, folder_id, f'artigos/dup_{i:02d}.pdf',
+                               f'%PDF-1.4 dup {i}'.encode('utf-8'))
+            self._index_pdf(data_dir, pdf['item_id'], pdf['sha256'],
+                            [(1, 'Intro', dup_text, self._make_vector({0: 0.99 - i * 0.001}))])
+
+        unique_ids = set()
+        for i in range(4):
+            pdf = self._upload(client, folder_id, f'artigos/u_{i}.pdf',
+                               f'%PDF-1.4 unique {i}'.encode('utf-8'))
+            unique_ids.add(pdf['item_id'])
+            self._index_pdf(data_dir, pdf['item_id'], pdf['sha256'],
+                            [(1, 'Resultados',
+                              f'Apoio forte pdf-{i + 1}: evidencia unica numero {i} alem do pool inicial.',
+                              self._make_vector({0: 0.70 - i * 0.01, i + 1: 0.5}))])
+
+        for mode in ('rerank', 'refined'):
+            results = client.post('/v1/search', json={
+                'query': 'evidencia unica alem do pool',
+                'mode': mode,
+                'scope': 'all',
+                'limit': 5,
+            }).json()['results']
+            self.assertEqual(len(results), 5, (mode, results))
+            self.assertTrue(unique_ids.issubset({r['item_id'] for r in results}), (mode, results))
+
+        # Autor em formato BibTeX "Sobrenome, Nome" com escape LaTeX
+        bib = (
+            r'@article{ferreira2023, title={Escapes BibTeX}, author={Ferreira, Jo{\~a}o and Silva, Ana}, year=2023}'
+        ).encode('utf-8')
+        self._upload(client, folder_id, 'referencias/escape.bib', bib)
+        doc_f = self._upload(client, folder_id, 'artigos/ferreira.pdf',
+                             b'%PDF-1.4 ferreira', citation_keys=['ferreira2023'])
+        self._index_pdf(data_dir, doc_f['item_id'], doc_f['sha256'],
+                        [(1, 'Secao', 'Dentro do filtro: evidencia do artigo de Joao Ferreira.',
+                          self._make_vector({0: 0.6, 15: 0.8}))])
+        by_author = client.post('/v1/search', json={
+            'query': 'evidencia artigo',
+            'mode': 'refined',
+            'author': 'joao ferreira',
+            'limit': 3,
+        }).json()['results']
+        self.assertEqual([r['item_id'] for r in by_author], [doc_f['item_id']])
+
+        # Combinação de autores diferentes NÃO deve casar ("joao silva")
+        wrong_pair = client.post('/v1/search', json={
+            'query': 'evidencia artigo',
+            'mode': 'refined',
+            'author': 'joao silva',
+            'limit': 3,
+        }).json()['results']
+        self.assertEqual(wrong_pair, [])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -20,6 +20,15 @@ class TestStructured(unittest.TestCase):
         self.assertEqual(list(choose(rows,range(5),4)),[0,2,4])
         self.assertEqual(expanded((1,'OCR','label','main','left','right')),'left\n\nmain\n\nright')
 
+    def test_choose_cross_item_dedup(self):
+        dup='Este paragrafo repetido serve para validar deduplicacao entre itens distintos.'
+        rows=[
+            ('doc1',None,None,1,dup),
+            ('doc2',None,None,1,'  '+dup.upper()+'  '),
+            ('doc3',None,None,1,'Outro paragrafo suficientemente longo e totalmente diferente.'),
+        ]
+        self.assertEqual(list(choose(rows,range(3),3)),[0,2])
+
     def test_warning(self):
         self.assertTrue(insufficient([-2,-.3]))
         self.assertFalse(insufficient([-2,0]))
