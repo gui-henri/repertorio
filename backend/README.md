@@ -47,3 +47,33 @@ PATH="$PWD/.venv/bin:$PATH" REPERTORIO_TEST_PYTHON="$PWD/.venv/bin/python" node 
 ```
 
 Os testes cobrem migração v1 → v2 (`002.sql`), mover/renomear preservando identidade/versões/vínculos, rejeição de cópias ambíguas, arquivamento ocultando da busca sem apagar histórico, restauração manual e automática, isolamento por dispositivo e bloqueio de arquivamento em massa em pastas desconectadas ou esvaziadas.
+
+## Busca conjunta (notas e PDFs) e filtros pré-corte
+
+Nos modos `refined`, `paragraphs`, `hybrid`, `rerank` e `semantic`, notas indexadas e passagens de PDFs são classificadas **em conjunto** na mesma escala comparável (cosseno E5 + BM25/RRF e, quando o Cross-Encoder está disponível, mesmo pool de reordenação).
+
+Parâmetros aceitos por `POST /v1/search`:
+
+- `scope`: `all` (padrão), `documents` ou `notes`.
+- `citation_key` e `doi`: restringem a PDFs e notas vinculados à obra (relações `identifies` e `related`).
+- `author` e `year`: filtram obras (ignorando acentos e chaves BibTeX em `author`/`editor`) e os itens vinculados a elas.
+- `tag` ou `tags`: exigem itens com **todas** as tags informadas (lógica AND, normalizadas sem `#`).
+
+Todos os filtros são aplicados **antes** do limite (`limit`), da fusão RRF e do pool do Cross-Encoder (inclusive no fallback FTS5 de notas). Duplicatas com texto normalizado idêntico (`>= 24` caracteres) entre itens distintos são removidas, mantendo o limite de até 2 trechos por página de PDF em `refined`/`paragraphs` (1 por página em `hybrid`/`rerank`/`semantic`) e até 2 trechos por nota. Em modos vetoriais com `scope='all'`, o fallback FTS5 para notas ainda sem embedding é acionado quando nenhum item vetorizado retorna resultados (evitando misturar escalas BM25 e vetorial).
+
+### Como reproduzir os testes de regressão
+
+```bash
+.venv/bin/python -B -X utf8 -m unittest backend.test_structured backend.test_api.JointRankingTests -v
+PATH="$PWD/.venv/bin:$PATH" REPERTORIO_TEST_PYTHON="$PWD/.venv/bin/python" node --test extensao/test_extension.js
+```
+
+Os testes cobrem: uma nota diretamente relevante contra cinco PDFs tangenciais (e o caso inverso), filtragem por `scope`, `author`, `year`, `citation_key`, `doi` e múltiplas `tags` antes do corte (incluindo fallback FTS5 com mais de 30 notas) e redução de duplicatas entre itens.
+
+Exemplo de consulta HTTP combinando filtros:
+
+```bash
+curl -s -X POST http://127.0.0.1:8765/v1/search \
+  -H "Content-Type: application/json" \
+  -d '{"query":"balanceamento de carga","mode":"refined","scope":"all","author":"joao mendes","year":2022,"tags":["mestrado","sistemas"],"limit":5}'
+```

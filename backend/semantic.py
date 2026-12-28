@@ -122,17 +122,25 @@ class Search:
         limits={rev:body_end(text or '') for rev,text in c.db.execute('''SELECT x.revision_id,x.text_content
             FROM extraction x JOIN current_revision r ON r.id=x.revision_id
             JOIN item i ON i.id=r.item_id WHERE i.kind='document' AND i.archived_at IS NULL ''')}
+        keys_by_item={}
+        for item_id, cite_key in c.db.execute("""SELECT a.item_id, w.citation_key
+            FROM item_work a JOIN work w ON w.id=a.work_id
+            ORDER BY CASE WHEN a.relation='identifies' THEN 0 ELSE 1 END, w.citation_key"""):
+            keys_by_item.setdefault(item_id, []).append(cite_key)
         rows=c.db.execute("""SELECT ch.revision_id,ch.end_offset,i.kind,coalesce(s.relative_path,''),
-            i.id,i.title,coalesce(w.citation_key,''),ch.page_start,
+            i.id,i.title,ch.page_start,
             ch.content,ch.section,e.vector FROM embedding e JOIN chunk ch ON ch.id=e.chunk_id
             JOIN current_revision r ON r.id=ch.revision_id JOIN item i ON i.id=r.item_id
             LEFT JOIN sync_file s ON s.item_id=i.id
-            LEFT JOIN item_work a ON a.item_id=i.id AND a.relation='identifies'
-            LEFT JOIN work w ON w.id=a.work_id WHERE e.model_id=? AND i.kind IN ('document','note')
+            WHERE e.model_id=? AND i.kind IN ('document','note')
             AND i.archived_at IS NULL
             ORDER BY ch.id""",(MODEL_ID,)).fetchall()
-        filtered=[r for r in rows if r[2]=='note' or r[1] is None or r[1]<=limits.get(r[0],len(r[8])+1)]
-        self.rows=[r[4:] for r in filtered]
+        filtered=[r for r in rows if r[2]=='note' or r[1] is None or r[1]<=limits.get(r[0],len(r[7])+1)]
+        self.rows=[
+            (r[4], r[5], (keys_by_item.get(r[4]) or [''])[0], r[6], r[7], r[8], r[9])
+            for r in filtered
+        ]
+        self.row_keys=[frozenset(keys_by_item.get(r[4],())) for r in filtered]
         self.meta=[(r[2],r[3]) for r in filtered]
         if not self.rows:
             raise ValueError('Execute o comando indexar primeiro.')
@@ -150,10 +158,12 @@ class Search:
             from structured import Refined
             if self.structured is None:
                 self.structured=Refined(self.catalog)
-            return self.structured.find(self,q,k,key)
+            return self.structured.find(self,q,k,key,scope=scope,allowed_items=allowed_items)
         hybrid=hybrid or rerank
         scores=self.matrix@self.encoder.encode([q.strip()],'query')[0]
         seen=set()
+        seen_note_texts=set()
+        seen_global_texts=set()
         note_counts={}
         result=[]
         def eligible(i):
@@ -164,7 +174,7 @@ class Search:
                 return False
             if allowed_items is not None and self.rows[i][0] not in allowed_items:
                 return False
-            if key and self.rows[i][2] != key:
+            if key and key not in self.row_keys[i]:
                 return False
             return True
         order=[int(i) for i in np.argsort(-scores) if eligible(i)]
@@ -175,23 +185,43 @@ class Search:
             semantic_rank={idx:r for r,idx in enumerate(order,1)}
             lexical=[idx for idx in self.lexical.rank(q) if idx in semantic_rank]
             order,values,ranks=fuse(order,lexical)
+        def select_unique(candidates, limit=None):
+            seen=set()
+            seen_note_texts=set()
+            seen_global_texts=set()
+            note_counts={}
+            selected=[]
+            for j in candidates:
+                item,_,_,page,body,_,_=self.rows[j]
+                kind=self.meta[j][0]
+                normalized=' '.join((body or '').casefold().split())
+                if len(normalized)>=24 and normalized in seen_global_texts:
+                    continue
+                if kind=='document':
+                    if (item,page) in seen:
+                        continue
+                    seen.add((item,page))
+                else:
+                    if note_counts.get(item,0)>=2 or (item,normalized) in seen_note_texts:
+                        continue
+                    seen_note_texts.add((item,normalized))
+                    note_counts[item]=note_counts.get(item,0)+1
+                if len(normalized)>=24:
+                    seen_global_texts.add(normalized)
+                selected.append(j)
+                if limit is not None and len(selected)>=limit:
+                    break
+            return selected
         if rerank and order:
-            from reranker import Reranker,reorder
+            from reranker import Reranker,POOL,reorder
             if self.reranker is None:
                 self.reranker=Reranker()
             previous={idx:r for r,idx in enumerate(order,1)}
-            order,logits=reorder(self.rows,order,q,self.reranker,k)
-        for j in order:
+            unique_order=select_unique(order,limit=max(POOL,k))
+            order,logits=reorder(self.rows,unique_order,q,self.reranker,k)
+        for j in select_unique(order,limit=k):
             item,title,cite,page,body,mode,_=self.rows[j]
             kind,rel_path=self.meta[j]
-            if kind=='document':
-                if (item,page) in seen:
-                    continue
-                seen.add((item,page))
-            else:
-                if note_counts.get(item,0)>=2:
-                    continue
-                note_counts[item]=note_counts.get(item,0)+1
             result.append(dict(item=item,title=title,key=cite,page=page,text=body,
                                mode=mode or ('nota' if kind=='note' else 'texto'),
                                kind=kind,relative_path=rel_path,score=float(scores[j])))
@@ -199,7 +229,5 @@ class Search:
                 result[-1].update(rrf=values[j],semantic_rank=semantic_rank[j],lexical_rank=ranks.get(j))
             if rerank:
                 result[-1].update(logit=logits[j],hybrid_chunk_rank=previous[j])
-            if len(result)==k:
-                break
         return result
 

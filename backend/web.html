@@ -83,6 +83,9 @@
       <select id="work-filter" aria-label="Filtrar por obra">
         <option value="">Todas as obras</option>
       </select>
+      <input id="author-filter" type="text" placeholder="Autor (opcional)" aria-label="Filtrar por autor">
+      <input id="year-filter" type="number" min="1" max="9999" placeholder="Ano" style="width:96px" aria-label="Filtrar por ano">
+      <input id="tags-filter" type="text" placeholder="Tags (a, b)" aria-label="Filtrar por tags">
       <button class="primary" type="submit">Buscar</button>
     </form>
     <div id="search-feedback"></div>
@@ -209,6 +212,15 @@ async function runSearch(ev) {
   };
   const key = el('work-filter').value;
   if (key) body.citation_key = key;
+  const author = el('author-filter').value.trim();
+  if (author) body.author = author;
+  const yearVal = el('year-filter').value.trim();
+  if (yearVal) body.year = Number(yearVal);
+  const rawTags = el('tags-filter').value
+    .split(',')
+    .map(t => t.trim().replace(/^#+/, ''))
+    .filter(Boolean);
+  if (rawTags.length) body.tags = rawTags;
   const resp = await apiFetch('/v1/search', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

@@ -2,8 +2,10 @@
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import re
 import sqlite3
 import threading
+import unicodedata
 
 from catalog import associate_item, import_bytes
 from config import bootstrap_paths, get_settings
@@ -41,6 +43,53 @@ def _clean_keys(citation_keys):
         if key and key not in seen:
             seen.add(key)
             result.append(key)
+    return result
+
+
+def _fold_text(text):
+    cleaned = re.sub(r'\\[`\'^"~=.uvHcdbkr]\s*(?=[A-Za-z])', '', text or '')
+    cleaned = re.sub(r'[{}]', '', cleaned)
+    decomposed = unicodedata.normalize('NFKD', cleaned)
+    stripped = ''.join(ch for ch in decomposed if unicodedata.category(ch) != 'Mn')
+    return ' '.join(stripped.casefold().split())
+
+
+def _author_matches(query_author, metadata):
+    target = _fold_text(query_author)
+    if not target:
+        return True
+    raw_names = ' and '.join(str(metadata.get(field) or '') for field in ('author', 'editor') if metadata.get(field))
+    if not raw_names:
+        return False
+    folded_all = _fold_text(raw_names)
+    if target in folded_all:
+        return True
+    query_tokens = re.findall(r'\w+', target)
+    if not query_tokens:
+        return False
+    for entry in re.split(r'\s+and\s+', raw_names, flags=re.I):
+        entry_tokens = set(re.findall(r'\w+', _fold_text(entry)))
+        if all(tok in entry_tokens for tok in query_tokens):
+            return True
+    return False
+
+
+def _clean_tags(tag=None, tags=None):
+    raw_items = []
+    if tag is not None:
+        raw_items.append(tag)
+    if tags is not None:
+        if isinstance(tags, str):
+            raw_items.extend(tags.split(','))
+        else:
+            raw_items.extend(tags)
+    result = []
+    seen = set()
+    for raw in raw_items:
+        clean = str(raw or '').strip().lstrip('#').strip().casefold()
+        if clean and clean not in seen:
+            seen.add(clean)
+            result.append(clean)
     return result
 
 
@@ -108,6 +157,14 @@ class LibraryService:
             WHERE i.archived_at IS NULL
             ORDER BY it.item_id, it.tag_id"""
         ).fetchall())
+        works_sig = tuple(db.execute(
+            """SELECT a.item_id, a.relation, w.citation_key, w.year, coalesce(w.doi, ''), w.metadata
+            FROM item_work a
+            JOIN work w ON w.id=a.work_id
+            JOIN item i ON i.id=a.item_id
+            WHERE i.archived_at IS NULL
+            ORDER BY a.item_id, a.relation, w.citation_key"""
+        ).fetchall())
         emb_count = db.execute(
             'SELECT count(*) FROM embedding WHERE model_id=?', (MODEL_ID,)
         ).fetchone()[0]
@@ -117,7 +174,7 @@ class LibraryService:
             structured_sig = (st.st_mtime_ns, st.st_size)
         else:
             structured_sig = None
-        return (items, tags_sig, emb_count, structured_sig)
+        return (items, tags_sig, works_sig, emb_count, structured_sig)
 
     def _tags_for_items(self, db, item_ids):
         if not item_ids:
@@ -945,17 +1002,102 @@ class LibraryService:
             return None, False
         return doi_key, True
 
-    def _search_notes(self, db, lib, query, effective_key, limit, allowed_items=None):
-        import re
-        raw_hits = lib.search(query)
+    def _resolve_filters(self, db, citation_key, doi, author, year, effective_tags):
+        effective_key, matched = self._resolve_scope(db, citation_key, doi)
+        if not matched:
+            return None, None, None, False
+
+        author_folded = _fold_text(author)
+        work_items = None
+        matching_work_keys = None
+        if effective_key or author_folded or year is not None:
+            work_ids = []
+            matching_work_keys = set()
+            for work_id, cite_key, w_year, raw_meta in db.execute(
+                'SELECT id, citation_key, year, metadata FROM work'
+            ).fetchall():
+                if effective_key and cite_key != effective_key:
+                    continue
+                meta = json.loads(raw_meta or '{}')
+                if year is not None:
+                    resolved_year = w_year
+                    if resolved_year is None:
+                        raw_year = str(meta.get('year', '')).strip()
+                        resolved_year = int(raw_year) if re.fullmatch(r'\d{1,4}', raw_year) else None
+                    if resolved_year != year:
+                        continue
+                if author_folded and not _author_matches(author, meta):
+                    continue
+                work_ids.append(work_id)
+                matching_work_keys.add(cite_key)
+            if not work_ids:
+                return effective_key, set(), set(), True
+            placeholders = ','.join('?' for _ in work_ids)
+            work_items = {
+                row[0] for row in db.execute(
+                    f"""SELECT DISTINCT a.item_id
+                    FROM item_work a JOIN item i ON i.id=a.item_id
+                    WHERE a.work_id IN ({placeholders}) AND i.archived_at IS NULL""",
+                    tuple(work_ids),
+                ).fetchall()
+            }
+
+        tag_items = None
+        if effective_tags:
+            placeholders = ','.join('?' for _ in effective_tags)
+            tag_items = {
+                row[0] for row in db.execute(
+                    f"""SELECT it.item_id
+                    FROM item_tag it JOIN tag t ON t.id=it.tag_id
+                    JOIN item i ON i.id=it.item_id
+                    WHERE t.name IN ({placeholders}) AND i.archived_at IS NULL
+                    GROUP BY it.item_id
+                    HAVING count(DISTINCT t.name)=?""",
+                    (*effective_tags, len(effective_tags)),
+                ).fetchall()
+            }
+
+        if work_items is not None and tag_items is not None:
+            allowed_items = work_items & tag_items
+        elif work_items is not None:
+            allowed_items = work_items
+        elif tag_items is not None:
+            allowed_items = tag_items
+        else:
+            allowed_items = None
+        return effective_key, allowed_items, matching_work_keys, True
+
+    def _search_notes(self, db, lib, query, effective_key, limit, allowed_items=None, matching_work_keys=None):
+        if allowed_items is not None and not allowed_items:
+            return []
+        where_parts = ["i.kind='note'", "i.archived_at IS NULL", "search MATCH ?"]
+        filter_params = []
+        if allowed_items is not None:
+            placeholders = ','.join('?' for _ in allowed_items)
+            where_parts.append(f"r.item_id IN ({placeholders})")
+            filter_params.extend(sorted(allowed_items))
+        where_sql = ' AND '.join(where_parts)
+        fetch_limit = max(limit * 10, 50)
+
+        phrase_expr = '"' + query.replace('"', '""') + '"'
+        raw_hits = db.execute(
+            f'''SELECT r.item_id, r.number, c.content FROM search
+            JOIN chunk c ON c.id=search.rowid JOIN current_revision r ON r.id=c.revision_id
+            JOIN item i ON i.id=r.item_id
+            WHERE {where_sql} ORDER BY rank, c.id LIMIT ?''',
+            (phrase_expr, *filter_params, fetch_limit),
+        ).fetchall()
         if not raw_hits:
             tokens = [t for t in re.findall(r'\w{2,}', query.casefold()) if t not in ('de', 'do', 'da', 'dos', 'das', 'em', 'no', 'na', 'um', 'uma', 'para', 'com', 'por', 'que')]
             if tokens:
                 expr = ' OR '.join('"' + t.replace('"', '""') + '"' for t in tokens[:24])
-                raw_hits = db.execute('''SELECT r.item_id, r.number, c.content FROM search
+                raw_hits = db.execute(
+                    f'''SELECT r.item_id, r.number, c.content FROM search
                     JOIN chunk c ON c.id=search.rowid JOIN current_revision r ON r.id=c.revision_id
                     JOIN item i ON i.id=r.item_id
-                    WHERE i.kind='note' AND i.archived_at IS NULL AND search MATCH ? ORDER BY bm25(search) LIMIT 30''', (expr,)).fetchall()
+                    WHERE {where_sql} ORDER BY bm25(search), c.id LIMIT ?''',
+                    (expr, *filter_params, fetch_limit),
+                ).fetchall()
         if not raw_hits:
             return []
         item_ids = list({item_id for item_id, _, _ in raw_hits})
@@ -970,15 +1112,30 @@ class LibraryService:
         tags_map = self._tags_for_items(db, item_ids)
         dois_map = dict(db.execute('SELECT citation_key, doi FROM work').fetchall())
         results = []
+        note_counts = {}
+        seen_note_texts = set()
+        seen_global_texts = set()
         for item_id, revision, content in raw_hits:
             if item_id not in meta:
-                continue
-            if allowed_items is not None and item_id not in allowed_items:
                 continue
             item_keys = keys_map.get(item_id, [])
             if effective_key and effective_key not in item_keys:
                 continue
-            chosen_key = effective_key if effective_key else (item_keys[0] if item_keys else '')
+            normalized = ' '.join((content or '').casefold().split())
+            if note_counts.get(item_id, 0) >= 2 or (item_id, normalized) in seen_note_texts:
+                continue
+            if len(normalized) >= 24 and normalized in seen_global_texts:
+                continue
+            seen_note_texts.add((item_id, normalized))
+            if len(normalized) >= 24:
+                seen_global_texts.add(normalized)
+            note_counts[item_id] = note_counts.get(item_id, 0) + 1
+            if effective_key:
+                chosen_key = effective_key
+            elif matching_work_keys:
+                chosen_key = next((k for k in item_keys if k in matching_work_keys), item_keys[0] if item_keys else '')
+            else:
+                chosen_key = item_keys[0] if item_keys else ''
             results.append({
                 'item_id': item_id,
                 'kind': 'note',
@@ -1002,21 +1159,29 @@ class LibraryService:
                 break
         return results
 
-    def search(self, query, mode='hybrid', citation_key=None, doi=None, limit=5, scope='all', tag=None):
+    def search(self, query, mode='hybrid', citation_key=None, doi=None, limit=5, scope='all', tag=None,
+               tags=None, author=None, year=None):
         if mode not in SEARCH_MODES:
             raise ValueError(f'Modo inválido. Use um de: {", ".join(SEARCH_MODES)}.')
         if scope not in SEARCH_SCOPES:
             raise ValueError(f'Escopo inválido. Use um de: {", ".join(SEARCH_SCOPES)}.')
         if not 1 <= limit <= 20:
             raise ValueError('Limite deve estar entre 1 e 20.')
+        if year is not None and (isinstance(year, bool) or not isinstance(year, int) or not 1 <= year <= 9999):
+            raise ValueError('Ano inválido.')
         clean_query = (query or '').strip()
-        tag_clean = (tag or '').strip().lstrip('#').casefold() or None
+        effective_tags = _clean_tags(tag=tag, tags=tags)
+        tag_compat = effective_tags[0] if len(effective_tags) == 1 else None
+        author_clean = (author or '').strip() or None
         effective_scope = 'notes' if mode == 'notes' else scope
         base_response = {
             'query': clean_query,
             'mode': mode,
             'scope': effective_scope,
-            'tag': tag_clean,
+            'tag': tag_compat,
+            'tags': effective_tags or None,
+            'author': author_clean,
+            'year': year,
             'citation_key': (citation_key or '').strip() or None,
             'doi': (doi or '').strip() or None,
             'index_ready': True,
@@ -1029,21 +1194,14 @@ class LibraryService:
 
         with self._search_lock:
             with self._open() as lib:
-                effective_key, matched = self._resolve_scope(lib.db, citation_key, doi)
+                effective_key, allowed_items, matching_work_keys, matched = self._resolve_filters(
+                    lib.db, citation_key, doi, author_clean, year, effective_tags
+                )
                 if not matched:
                     return base_response
                 base_response['citation_key'] = effective_key
-
-                allowed_items = None
-                if tag_clean:
-                    allowed_items = {
-                        row[0] for row in lib.db.execute("""SELECT it.item_id
-                            FROM item_tag it JOIN tag t ON t.id=it.tag_id
-                            JOIN item i ON i.id=it.item_id
-                            WHERE t.name=? AND i.archived_at IS NULL""", (tag_clean,)).fetchall()
-                    }
-                    if not allowed_items:
-                        return base_response
+                if allowed_items is not None and not allowed_items:
+                    return base_response
 
                 if mode == 'notes':
                     has_note_emb = lib.db.execute("""SELECT 1 FROM embedding e
@@ -1053,7 +1211,8 @@ class LibraryService:
                         WHERE i.kind='note' AND i.archived_at IS NULL AND e.model_id=? LIMIT 1""", (MODEL_ID,)).fetchone() is not None
                     if not has_note_emb or not self._can_embed():
                         base_response['results'] = self._search_notes(
-                            lib.db, lib, clean_query, effective_key, limit, allowed_items=allowed_items
+                            lib.db, lib, clean_query, effective_key, limit,
+                            allowed_items=allowed_items, matching_work_keys=matching_work_keys,
                         )
                         return base_response
 
@@ -1070,7 +1229,8 @@ class LibraryService:
                         self._refined_sig = None
                         if effective_scope in ('all', 'notes'):
                             base_response['results'] = self._search_notes(
-                                lib.db, lib, clean_query, effective_key, limit, allowed_items=allowed_items
+                                lib.db, lib, clean_query, effective_key, limit,
+                                allowed_items=allowed_items, matching_work_keys=matching_work_keys,
                             )
                             return base_response
                         base_response['index_ready'] = False
@@ -1103,13 +1263,13 @@ class LibraryService:
                         return base_response
                     engine.structured = self._refined_engine
 
+                from structured import reranker_available
+                can_rerank = (self._reranker is not None) or reranker_available(self.models_dir)
                 use_rerank = mode == 'rerank'
-                if use_rerank and self._reranker is None:
-                    from structured import reranker_available
-                    if not reranker_available(self.models_dir):
-                        use_rerank = False
-                        mode = 'hybrid'
-                        base_response['mode'] = 'hybrid'
+                if use_rerank and not can_rerank:
+                    use_rerank = False
+                    mode = 'hybrid'
+                    base_response['mode'] = 'hybrid'
 
                 revisions = dict(lib.db.execute('SELECT item_id, number FROM current_revision').fetchall())
                 dois = dict(lib.db.execute('SELECT citation_key, doi FROM work').fetchall())
@@ -1120,47 +1280,40 @@ class LibraryService:
                 try:
                     with self._model_lock:
                         if mode == 'notes' or effective_scope == 'notes':
+                            rerank_notes = use_rerank or (mode == 'refined' and can_rerank)
+                            if rerank_notes and engine.reranker is None:
+                                from reranker import Reranker
+                                engine.reranker = Reranker(self.models_dir)
                             raw_hits = engine.find(
                                 clean_query,
                                 k=limit,
                                 key=effective_key,
-                                hybrid=True,
+                                hybrid=(mode != 'semantic'),
+                                rerank=rerank_notes,
                                 scope='notes',
                                 allowed_items=allowed_items,
                             )
                         elif mode in ('paragraphs', 'refined') and refined_ready:
-                            doc_hits = self._refined_engine.find(
-                                engine, clean_query, limit, effective_key,
+                            raw_hits = self._refined_engine.find(
+                                engine,
+                                clean_query,
+                                limit,
+                                effective_key,
                                 use_reranker=(mode == 'refined'),
+                                scope=effective_scope,
+                                allowed_items=allowed_items,
                             )
-                            if allowed_items is not None:
-                                doc_hits = [h for h in doc_hits if h['item'] in allowed_items]
-                            if effective_scope == 'documents':
-                                raw_hits = doc_hits
-                            else:
-                                note_hits = engine.find(
-                                    clean_query,
-                                    k=limit,
-                                    key=effective_key,
-                                    hybrid=True,
-                                    scope='notes',
-                                    allowed_items=allowed_items,
-                                )
-                                if mode == 'paragraphs':
-                                    raw_hits = sorted(
-                                        doc_hits + note_hits,
-                                        key=lambda h: h.get('rrf', h.get('score', 0.0)),
-                                        reverse=True,
-                                    )[:limit]
-                                else:
-                                    raw_hits = (doc_hits + note_hits)[:limit] if doc_hits else note_hits[:limit]
                         else:
+                            rerank_fallback = use_rerank or (mode == 'refined' and can_rerank)
+                            if rerank_fallback and engine.reranker is None:
+                                from reranker import Reranker
+                                engine.reranker = Reranker(self.models_dir)
                             raw_hits = engine.find(
                                 clean_query,
                                 k=limit,
                                 key=effective_key,
                                 hybrid=(mode in ('hybrid', 'paragraphs', 'refined')),
-                                rerank=use_rerank,
+                                rerank=rerank_fallback,
                                 scope=effective_scope,
                                 allowed_items=allowed_items,
                             )
@@ -1168,6 +1321,40 @@ class LibraryService:
                     engine.catalog = None
                     if engine.reranker is not None and self._reranker is None:
                         self._reranker = engine.reranker
+
+                if not raw_hits and effective_scope in ('all', 'notes'):
+                    if allowed_items is not None:
+                        ph = ','.join('?' for _ in allowed_items)
+                        has_unembedded_note = lib.db.execute(
+                            f"""SELECT 1 FROM current_revision r
+                            JOIN item i ON i.id=r.item_id
+                            WHERE i.kind='note' AND i.archived_at IS NULL
+                            AND i.id IN ({ph})
+                            AND NOT EXISTS (
+                                SELECT 1 FROM embedding e JOIN chunk c ON c.id=e.chunk_id
+                                WHERE c.revision_id=r.id AND e.model_id=?
+                            ) LIMIT 1""",
+                            (*sorted(allowed_items), MODEL_ID),
+                        ).fetchone() is not None
+                    else:
+                        has_unembedded_note = lib.db.execute(
+                            """SELECT 1 FROM current_revision r
+                            JOIN item i ON i.id=r.item_id
+                            WHERE i.kind='note' AND i.archived_at IS NULL
+                            AND NOT EXISTS (
+                                SELECT 1 FROM embedding e JOIN chunk c ON c.id=e.chunk_id
+                                WHERE c.revision_id=r.id AND e.model_id=?
+                            ) LIMIT 1""",
+                            (MODEL_ID,),
+                        ).fetchone() is not None
+                    if has_unembedded_note:
+                        base_response['results'] = self._search_notes(
+                            lib.db, lib, clean_query, effective_key, limit,
+                            allowed_items=allowed_items, matching_work_keys=matching_work_keys,
+                        )
+                        return base_response
+
+                all_keys = self._keys_for_items(lib.db, [hit['item'] for hit in raw_hits])
 
         insufficient = bool(raw_hits and raw_hits[0].get('insufficient'))
         top_warning = (
@@ -1177,9 +1364,19 @@ class LibraryService:
         results = []
         for hit in raw_hits:
             item_id = hit['item']
-            cite = hit.get('key') or ''
+            item_keys = all_keys.get(item_id, [])
+            if effective_key and effective_key in item_keys:
+                cite = effective_key
+            elif matching_work_keys:
+                primary = hit.get('key') or ''
+                if primary in matching_work_keys:
+                    cite = primary
+                else:
+                    cite = next((k for k in item_keys if k in matching_work_keys), primary or (item_keys[0] if item_keys else ''))
+            else:
+                cite = hit.get('key') or (item_keys[0] if item_keys else '')
             kind = hit.get('kind') or kinds_map.get(item_id, 'document')
-            is_refined = 'core' in hit
+            is_refined = ('core' in hit) and (kind == 'document')
             context = None
             if is_refined:
                 context = {
