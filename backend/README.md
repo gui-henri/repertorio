@@ -77,3 +77,14 @@ curl -s -X POST http://127.0.0.1:8765/v1/search \
   -H "Content-Type: application/json" \
   -d '{"query":"balanceamento de carga","mode":"refined","scope":"all","author":"joao mendes","year":2022,"tags":["mestrado","sistemas"],"limit":5}'
 ```
+
+## Avaliação ampliada de relevância
+
+As 13 consultas originais (`backend/passage_eval.py`, `backend/refined_eval.py`, `backend/judgments.json` e `backend/refined_grades.json`) permanecem preservadas como referência. O conjunto ampliado (`backend/relevance_eval.py`, `backend/relevance_report_view.py`, `backend/eval_expanded.json` e `backend/eval_expanded_human.json`) avalia outros temas, notas pessoais, busca mista e consultas sem resposta, separando métricas automáticas, notas humanas (somente hashes opacos) e latência por modo.
+
+```bash
+.venv/bin/python -B -X utf8 -m unittest discover -s backend -p test_relevance_eval.py -v
+PYTHONPATH=backend .venv/bin/python -B -X utf8 backend/relevance_eval.py --synthetic --judgments backend/eval_expanded_human.json --output /tmp/repertorio-eval
+```
+
+Consulte [docs/avaliacao-relevancia.md](../docs/avaliacao-relevancia.md) para execução com modelos ONNX reais, acervos privados fora do Git e fluxo de revisão humana.
