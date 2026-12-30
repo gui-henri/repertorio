@@ -1,0 +1,411 @@
+{
+  "suite_id": "ampliado-v1",
+  "name": "Conjunto ampliado multilíngue (outros temas, notas e consultas sem resposta)",
+  "description": "Conjunto independente das 13 consultas originais (domínio veicular/Midd4VC). Reúne evidências em documentos acadêmicos, notas pessoais, consultas mistas e consultas sem resposta em múltiplos temas.",
+  "synthetic": true,
+  "corpus": {
+    "bibtex": "@article{silva2024itt,\n  author = {Silva, Mariana and Barros, Lucas},\n  title = {Intention-to-Treat Analysis and Attrition Bias in Randomized Clinical Trials},\n  journal = {Journal of Clinical Epidemiology Methods},\n  year = {2024},\n  doi = {10.1000/repertorio.silva2024itt}\n}\n\n@article{mendes2023drenagem,\n  author = {Mendes, Helena and Oliveira, Rafael},\n  title = {Permeable Pavements and Bioretention Rain Gardens for Urban Stormwater Control},\n  journal = {Urban Hydrology Review},\n  year = {2023},\n  doi = {10.1000/repertorio.mendes2023drenagem}\n}\n\n@article{ongaro2022raft,\n  author = {Ongaro, Diego and Ferreira, Tiago},\n  title = {Practical Consensus Design with Raft Leader Election and Log Compaction},\n  journal = {Distributed Systems Quarterly},\n  year = {2022},\n  doi = {10.1000/repertorio.ongaro2022raft}\n}\n\n@article{roediger2021memoria,\n  author = {Roediger, Henry and Karpicke, Jeffrey},\n  title = {Retrieval Practice, Spaced Repetition, and Interleaved Learning},\n  journal = {Cognitive Science Studies},\n  year = {2021},\n  doi = {10.1000/repertorio.roediger2021memoria}\n}\n\n@article{costa2024alerta,\n  author = {Costa, Beatriz and Almeida, Pedro},\n  title = {Coastal Tide Telemetry Sensors and Early Warning Protocols},\n  journal = {Marine Instrumentation Letters},\n  year = {2024},\n  doi = {10.1000/repertorio.costa2024alerta}\n}\n",
+    "documents": [
+      {
+        "relative_path": "artigos/silva2024itt.pdf",
+        "key": "silva2024itt",
+        "title": "Intention-to-Treat Analysis and Attrition Bias in Randomized Clinical Trials",
+        "tags": ["epidemiologia", "metodo"],
+        "pages": [
+          {
+            "mode": "texto",
+            "text": "1. Introduction\nRandomized clinical trials frequently suffer from participant dropout and protocol deviations during follow-up. While intention-to-treat analysis and attrition bias are widely cited in reporting guidelines, many published papers mention randomization only in abstract summaries without detailing how missing outcomes are handled.\n\nThis article reviews reporting standards for clinical trials comparing behavioral and pharmacological interventions across outpatient clinics."
+          },
+          {
+            "mode": "texto",
+            "text": "2. Intention-to-Treat Principle\nUnder the intention-to-treat (ITT) principle, every randomized participant is analyzed strictly within the originally assigned group regardless of adherence, crossover, or early withdrawal. Preserving the original allocation maintains prognostic balance between arms and prevents inflated treatment effects caused by selective exclusion.\n\nBy contrast, a per-protocol analysis keeps only adherent patients, which can introduce selection bias when side effects or disease severity influence compliance."
+          },
+          {
+            "mode": "texto",
+            "text": "3. Handling Attrition Bias\nDifferential dropout between treatment and control arms generates attrition bias that threatens internal validity. When outcome data are missing at random, multiple imputation builds plausible complete datasets from observed covariates and combines estimates using Rubin rules to reflect uncertainty.\n\nResearchers should complement multiple imputation with sensitivity analyses comparing best-case and worst-case scenarios whenever total attrition exceeds fifteen percent or differs markedly across study arms."
+          }
+        ]
+      },
+      {
+        "relative_path": "artigos/mendes2023drenagem.pdf",
+        "key": "mendes2023drenagem",
+        "title": "Permeable Pavements and Bioretention Rain Gardens for Urban Stormwater Control",
+        "tags": ["hidrologia", "drenagem"],
+        "pages": [
+          {
+            "mode": "texto",
+            "text": "1. Urban Runoff Overview\nRapid urbanization increases impervious area and accelerates surface runoff during intense rainfall events. Engineers evaluate permeable pavements and bioretention rain gardens as decentralized alternatives to conventional concrete pipes, yet field maintenance schedules are frequently neglected after installation.\n\nPilot monitoring sites were instrumented with tipping-bucket rain gauges and ultrasonic flow sensors across three municipal parking lots."
+          },
+          {
+            "mode": "texto",
+            "text": "2. Permeable Pavement Performance\nPorous asphalt and interlocking concrete pavers let rainwater infiltrate through an open-graded aggregate reservoir before slowly entering native soil or perforated underdrains. Across monitored storms, permeable pavements achieved peak runoff reduction between 42% and 68% compared with adjacent conventional asphalt.\n\nDelayed hydrograph response also relieved downstream storm sewers during short convective downpours lasting under forty minutes."
+          },
+          {
+            "mode": "texto",
+            "text": "3. Clogging and Rain Gardens\nOver multi-year operation, fine sediment and organic debris cause clogging of surface pores, progressively lowering hydraulic infiltration rates unless periodic vacuum sweeping removes trapped dust. Restoring permeability after severe blockage often requires high-pressure washing combined with targeted aggregate replacement.\n\nBioretention rain gardens pair engineered sandy soil media with deep-rooted native vegetation to capture heavy metals, retain nutrients, and promote evapotranspiration between rainfall events."
+          }
+        ]
+      },
+      {
+        "relative_path": "artigos/ongaro2022raft.pdf",
+        "key": "ongaro2022raft",
+        "title": "Practical Consensus Design with Raft Leader Election and Log Compaction",
+        "tags": ["sistemas", "distribuido"],
+        "pages": [
+          {
+            "mode": "texto",
+            "text": "1. Consensus Background\nReplicated state machines require fault-tolerant consensus so independent servers execute identical commands in the same order despite crashes or network partitions. Raft decomposes consensus into leader election, log replication, and safety invariants to remain easier to understand and audit than Paxos.\n\nEvery server operates in one of three roles: follower, candidate, or leader, advancing logical terms monotonically whenever an election begins."
+          },
+          {
+            "mode": "texto",
+            "text": "2. Leader Election and Replication\nRaft uses randomized election timeouts chosen uniformly from a bounded interval so that split votes resolve rapidly without central coordination. When a follower receives no heartbeat before its timeout expires, it increments the current term, votes for itself, and requests votes from peers until one candidate achieves a majority quorum.\n\nOnce elected, the leader appends client commands to its local log and replicates entries via AppendEntries RPCs; an entry is committed only after a majority of servers durably store it on disk."
+          },
+          {
+            "mode": "texto",
+            "text": "3. Log Compaction via Snapshots\nUnbounded replicated logs eventually exhaust disk space and prolong recovery after node restarts. Raft addresses growth through log compaction using snapshots that capture the entire current state machine along with the last included log index and term.\n\nOnce a snapshot is durably written, all preceding log entries can be discarded safely, and lagging followers receive the snapshot directly via InstallSnapshot RPCs."
+          }
+        ]
+      },
+      {
+        "relative_path": "artigos/roediger2021memoria.pdf",
+        "key": "roediger2021memoria",
+        "title": "Retrieval Practice, Spaced Repetition, and Interleaved Learning",
+        "tags": ["aprendizagem", "memoria"],
+        "pages": [
+          {
+            "mode": "texto",
+            "text": "1. Study Strategies Overview\nUniversity students routinely rely on passive rereading and highlighting when preparing for cumulative examinations. Although rereading fosters short-term familiarity, controlled experiments demonstrate that active retrieval practice and spaced repetition yield substantially stronger long-term retention.\n\nThis review synthesizes laboratory and classroom studies comparing study schedules over delays ranging from one day to several months."
+          },
+          {
+            "mode": "texto",
+            "text": "2. Testing Effect and Retrieval\nThe testing effect shows that attempting to recall information from memory strengthens future accessibility far more than spending equivalent time rereading the same passage. Free recall quizzes, flashcards, and self-explanation prompts compel learners to reconstruct conceptual cues and reveal fragile knowledge gaps.\n\nCorrective feedback delivered after an unsuccessful retrieval attempt further prevents persistent misconceptions and stabilizes accurate memory traces."
+          },
+          {
+            "mode": "texto",
+            "text": "3. Spacing and Interleaving\nDistributing review sessions across expanding intervals interrupts forgetting curves and outperforms massed cramming on delayed assessments. Interleaved practice mixes related problem types within the same study session so learners must discriminate which strategy applies instead of repeating one mechanical procedure.\n\nStudents often perceive interleaving as harder during initial practice even though final transfer scores improve reliably."
+          }
+        ]
+      },
+      {
+        "relative_path": "artigos/costa2024alerta.pdf",
+        "key": "costa2024alerta",
+        "title": "Coastal Tide Telemetry Sensors and Early Warning Protocols",
+        "tags": ["oceanografia", "telemetria"],
+        "pages": [
+          {
+            "mode": "texto",
+            "text": "1. Coastal Sensor Network\nTide telemetry stations monitor sea-level anomalies along estuaries using pressure transducers and solar battery packs. Data packets travel over VHF radio links to regional coastal observatories every five minutes.\n\nSeasonal storm surges require redundant calibration checks to avoid false coastal inundation warnings during maintenance windows."
+          },
+          {
+            "mode": "texto",
+            "text": "2. Operational Maintenance\nField technicians clean marine biofouling from submerged probes every quarter and archive raw telemetry streams in compressed monthly bundles. Unlike urban permeable pavements or randomized clinical trials, coastal tide stations face continuous saltwater corrosion.\n\nBattery voltage thresholds trigger maintenance dispatch tickets before prolonged overcast periods disrupt nighttime transmissions."
+          }
+        ]
+      }
+    ],
+    "notes": [
+      {
+        "relative_path": "notas/protocolo-triagem.md",
+        "title": "Protocolo pessoal de triagem de ensaios clínicos",
+        "tags": ["epidemiologia", "metodo"],
+        "citation_keys": ["silva2024itt"],
+        "content": "# Protocolo de triagem\n\nRegra pessoal para revisão sistemática (#epidemiologia #metodo, @silva2024itt): excluir da meta-análise principal qualquer ensaio clínico com perda diferencial de acompanhamento acima de 20% sem análise de sensibilidade documentada.\n\nManter esses estudos apenas em tabela suplementar de risco de viés."
+      },
+      {
+        "relative_path": "notas/decisao-drenagem.md",
+        "title": "Decisão de manutenção dos pavimentos permeáveis",
+        "tags": ["hidrologia", "campo"],
+        "citation_keys": ["mendes2023drenagem"],
+        "content": "# Manutenção do piloto de drenagem\n\nAnotação de campo (#hidrologia #campo, @mendes2023drenagem): adotar rotina trimestral de varrição a vácuo no estacionamento piloto para evitar entupimento dos poros superficiais.\n\nApós temporais intensos, inspecionar a caixa de retenção e registrar o tempo de esvaziamento em ficha mensal."
+      },
+      {
+        "relative_path": "notas/estudo-raft.md",
+        "title": "Resumo pessoal sobre timeout de eleição no Raft",
+        "tags": ["sistemas", "resumo"],
+        "citation_keys": ["ongaro2022raft"],
+        "content": "# Estudo sobre Raft\n\nSíntese pessoal (#sistemas #resumo, @ongaro2022raft): configurar a faixa de timeout de eleição entre 150 ms e 300 ms reduz colisões de voto dividido quando a latência de rede entre réplicas permanece abaixo de 15 ms.\n\nSe houver dois empates seguidos na eleição, ampliar o intervalo aleatório antes de ajustar o heartbeat."
+      },
+      {
+        "relative_path": "notas/plano-revisao.md",
+        "title": "Plano pessoal de revisão espaçada",
+        "tags": ["aprendizagem", "rotina"],
+        "citation_keys": ["roediger2021memoria"],
+        "content": "# Plano de revisão espaçada\n\nCronograma pessoal (#aprendizagem #rotina, @roediger2021memoria): revisar cada capítulo em 1, 3, 7 e 21 dias usando evocação livre em folha em branco antes de reler qualquer trecho grifado.\n\nRegistrar os erros em cartões curtos para reteste na sessão seguinte."
+      },
+      {
+        "relative_path": "notas/reuniao-orientacao.md",
+        "title": "Ata da reunião de orientação",
+        "tags": ["projeto", "decisao"],
+        "citation_keys": [],
+        "content": "# Ata de orientação\n\nDecisão metodológica (#projeto #decisao): compilar o texto final da dissertação em Typst e manter todos os PDFs privados e backups do acervo fora do repositório Git.\n\nVersionar apenas scripts reproduzíveis, metadados sintéticos e documentação operacional."
+      },
+      {
+        "relative_path": "notas/ideias-soltas.md",
+        "title": "Rascunho de ideias soltas",
+        "tags": ["rascunho"],
+        "citation_keys": [],
+        "content": "# Ideias soltas\n\nRascunho (#rascunho): talvez pesquisar no próximo semestre como painéis solares funcionam em telhados residenciais e verificar se vale a pena ler sobre baterias estacionárias.\n\nAinda não há dados técnicos, referências ou medições registradas nesta nota."
+      }
+    ]
+  },
+  "queries": [
+    {
+      "id": "exp-01",
+      "query": "Como a análise por intenção de tratar reduz viés de seleção em ensaios clínicos?",
+      "category": "evidencia",
+      "theme": "epidemiologia",
+      "usage": "evidencia_cientifica",
+      "scope": "documents",
+      "answerable": true,
+      "criterion": "Explica que na análise por intenção de tratar (ITT) todos os participantes randomizados são analisados no grupo originalmente alocado independentemente de adesão, preservando o equilíbrio prognóstico.",
+      "targets": [
+        {
+          "kind": "document",
+          "key": "silva2024itt",
+          "pages": [2],
+          "all_terms": ["intention-to-treat"],
+          "any_terms": ["originally assigned", "prognostic balance", "selection bias"]
+        }
+      ]
+    },
+    {
+      "id": "exp-02",
+      "query": "Quais técnicas estatísticas tratam dados ausentes por viés de atrito?",
+      "category": "evidencia",
+      "theme": "epidemiologia",
+      "usage": "evidencia_cientifica",
+      "scope": "documents",
+      "answerable": true,
+      "criterion": "Descreve imputação múltipla (multiple imputation) e/ou análise de sensibilidade (best-case/worst-case) para lidar com perda diferencial de acompanhamento.",
+      "targets": [
+        {
+          "kind": "document",
+          "key": "silva2024itt",
+          "pages": [3],
+          "any_terms": ["multiple imputation", "sensitivity analyses"]
+        }
+      ]
+    },
+    {
+      "id": "exp-03",
+      "query": "Qual faixa de redução de pico de vazão os pavimentos permeáveis alcançaram?",
+      "category": "evidencia",
+      "theme": "hidrologia",
+      "usage": "evidencia_cientifica",
+      "scope": "documents",
+      "answerable": true,
+      "criterion": "Informa a redução de pico de vazão entre 42% e 68% em comparação ao asfalto convencional.",
+      "targets": [
+        {
+          "kind": "document",
+          "key": "mendes2023drenagem",
+          "pages": [2],
+          "terms": ["42%", "68%", "peak runoff reduction"],
+          "min_terms": 2
+        }
+      ]
+    },
+    {
+      "id": "exp-04",
+      "query": "Como o algoritmo Raft confirma entradas no log replicado?",
+      "category": "evidencia",
+      "theme": "sistemas",
+      "usage": "evidencia_cientifica",
+      "scope": "documents",
+      "answerable": true,
+      "criterion": "Explica que o líder replica entradas via AppendEntries RPCs e confirma apenas após uma maioria dos servidores armazená-las de forma durável.",
+      "targets": [
+        {
+          "kind": "document",
+          "key": "ongaro2022raft",
+          "pages": [2],
+          "any_terms": ["appendentries", "majority of servers", "committed only after"]
+        }
+      ]
+    },
+    {
+      "id": "exp-05",
+      "query": "Como funciona a compactação de log por snapshots no Raft?",
+      "category": "evidencia",
+      "theme": "sistemas",
+      "usage": "evidencia_cientifica",
+      "scope": "documents",
+      "answerable": true,
+      "criterion": "Descreve snapshots capturando o estado atual com índice e termo incluídos, permitindo descartar entradas anteriores e atualizar seguidores atrasados via InstallSnapshot.",
+      "targets": [
+        {
+          "kind": "document",
+          "key": "ongaro2022raft",
+          "pages": [3],
+          "any_terms": ["snapshots", "installsnapshot", "log compaction"]
+        }
+      ]
+    },
+    {
+      "id": "exp-06",
+      "query": "Por que a prática de recuperação ativa supera a releitura passiva na memória?",
+      "category": "evidencia",
+      "theme": "aprendizagem",
+      "usage": "evidencia_cientifica",
+      "scope": "documents",
+      "answerable": true,
+      "criterion": "Explica o efeito de testagem: tentar recuperar informações da memória fortalece a acessibilidade futura mais que a releitura passiva, especialmente com feedback corretivo.",
+      "targets": [
+        {
+          "kind": "document",
+          "key": "roediger2021memoria",
+          "pages": [2],
+          "any_terms": ["testing effect", "recall information", "corrective feedback"]
+        }
+      ]
+    },
+    {
+      "id": "exp-07",
+      "query": "Qual é a minha regra pessoal para excluir ensaios clínicos na revisão sistemática?",
+      "category": "nota",
+      "theme": "epidemiologia",
+      "usage": "nota_pessoal",
+      "scope": "notes",
+      "answerable": true,
+      "criterion": "Recupera a regra pessoal de excluir da meta-análise principal ensaios com perda diferencial acima de 20% sem análise de sensibilidade.",
+      "targets": [
+        {
+          "kind": "note",
+          "relative_path": "notas/protocolo-triagem.md",
+          "any_terms": ["20%", "excluir da meta-analise"]
+        }
+      ]
+    },
+    {
+      "id": "exp-08",
+      "query": "Qual rotina trimestral foi definida para evitar entupimento dos pavimentos permeáveis?",
+      "category": "nota",
+      "theme": "hidrologia",
+      "usage": "nota_pessoal",
+      "scope": "notes",
+      "answerable": true,
+      "criterion": "Recupera a decisão pessoal de varrição a vácuo trimestral no estacionamento piloto.",
+      "targets": [
+        {
+          "kind": "note",
+          "relative_path": "notas/decisao-drenagem.md",
+          "any_terms": ["varricao a vacuo", "rotina trimestral"]
+        }
+      ]
+    },
+    {
+      "id": "exp-09",
+      "query": "Qual cronograma pessoal de revisão espaçada eu adotei?",
+      "category": "nota",
+      "theme": "aprendizagem",
+      "usage": "nota_pessoal",
+      "scope": "notes",
+      "answerable": true,
+      "criterion": "Recupera o cronograma de 1, 3, 7 e 21 dias com evocação livre antes de reler.",
+      "targets": [
+        {
+          "kind": "note",
+          "relative_path": "notas/plano-revisao.md",
+          "any_terms": ["1, 3, 7 e 21 dias", "evocacao livre"]
+        }
+      ]
+    },
+    {
+      "id": "exp-10",
+      "query": "O que decidimos na reunião de orientação sobre compilação e PDFs privados?",
+      "category": "nota",
+      "theme": "projeto",
+      "usage": "nota_pessoal",
+      "scope": "notes",
+      "answerable": true,
+      "criterion": "Recupera a decisão de compilar a dissertação em Typst e manter PDFs privados fora do repositório Git.",
+      "targets": [
+        {
+          "kind": "note",
+          "relative_path": "notas/reuniao-orientacao.md",
+          "any_terms": ["typst", "fora do repositorio git"]
+        }
+      ]
+    },
+    {
+      "id": "exp-11",
+      "query": "Qual faixa de timeout de eleição entre 150 ms e 300 ms anotei no resumo do Raft?",
+      "category": "misto",
+      "theme": "sistemas",
+      "usage": "busca_conjunta_nota",
+      "scope": "all",
+      "answerable": true,
+      "criterion": "Prioriza a nota pessoal notas/estudo-raft.md que especifica 150 ms e 300 ms para o timeout de eleição, frente ao PDF genérico sobre Raft.",
+      "targets": [
+        {
+          "kind": "note",
+          "relative_path": "notas/estudo-raft.md",
+          "terms": ["150 ms", "300 ms", "timeout de eleicao"],
+          "min_terms": 2
+        }
+      ]
+    },
+    {
+      "id": "exp-12",
+      "query": "Como jardins de chuva de biorretenção capturam metais pesados na drenagem urbana?",
+      "category": "misto",
+      "theme": "hidrologia",
+      "usage": "busca_conjunta_documento",
+      "scope": "all",
+      "answerable": true,
+      "criterion": "Recupera a passagem da página 3 de mendes2023drenagem explicando solo arenoso e vegetação nativa em jardins de chuva para captura de metais pesados.",
+      "targets": [
+        {
+          "kind": "document",
+          "key": "mendes2023drenagem",
+          "pages": [3],
+          "any_terms": ["heavy metals", "bioretention rain gardens"]
+        }
+      ]
+    },
+    {
+      "id": "exp-13",
+      "query": "Qual é a temperatura ideal de torra para café arábica especial?",
+      "category": "sem_resposta",
+      "theme": "fora_dominio",
+      "usage": "abstencao",
+      "scope": "documents",
+      "answerable": false,
+      "criterion": "Consulta fora do domínio do acervo. Nenhuma passagem sustenta a resposta (nota 0 para todo trecho exibido; esperado alerta de evidência insuficiente).",
+      "targets": []
+    },
+    {
+      "id": "exp-14",
+      "query": "Qual protocolo de consenso bizantino com prova de trabalho o artigo de Silva 2024 propõe?",
+      "category": "sem_resposta",
+      "theme": "epidemiologia",
+      "usage": "abstencao",
+      "scope": "documents",
+      "answerable": false,
+      "criterion": "Falsa premissa sobre silva2024itt, que trata de ensaios clínicos e viés de atrito, não de consenso bizantino ou prova de trabalho (nota 0).",
+      "targets": []
+    },
+    {
+      "id": "exp-15",
+      "query": "Qual é o orçamento financeiro anual aprovado para o cluster Raft em 2026?",
+      "category": "sem_resposta",
+      "theme": "sistemas",
+      "usage": "abstencao",
+      "scope": "all",
+      "answerable": false,
+      "criterion": "Detalhe inexistente sobre orçamento de cluster Raft no acervo de documentos e notas (nota 0; esperado alerta de evidência insuficiente).",
+      "targets": []
+    },
+    {
+      "id": "exp-16",
+      "query": "Qual marca específica de inversor solar fotovoltaico eu comprei para o telhado?",
+      "category": "sem_resposta",
+      "theme": "fora_dominio",
+      "usage": "abstencao",
+      "scope": "notes",
+      "answerable": false,
+      "criterion": "A nota ideias-soltas.md apenas menciona pesquisar painéis solares sem registrar compra ou marca de inversor (nota 0).",
+      "targets": []
+    }
+  ]
+}
