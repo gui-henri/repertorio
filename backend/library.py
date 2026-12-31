@@ -51,7 +51,10 @@ class Library:
             if version == 1:
                 self.db.executescript(Path(__file__).with_name('002.sql').read_text('utf-8'))
                 version = 2
-            if version != 2:
+            if version == 2:
+                self.db.executescript(Path(__file__).with_name('003.sql').read_text('utf-8'))
+                version = 3
+            if version != 3:
                 raise ValueError('Versão de banco incompatível')
         except Exception:
             self.db.close()
@@ -301,6 +304,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('root', type=Path)
     library = Library(parser.parse_args().root)
-    print('Biblioteca v2:', library.root.resolve())
+    print('Biblioteca v3:', library.root.resolve())
     library.db.close()
 

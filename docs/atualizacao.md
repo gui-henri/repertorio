@@ -46,3 +46,5 @@ code --install-extension ./repertorio.vsix --force
 Recarregue as janelas do VS Code, confira a versão e a pasta em `repertorio.libraryDir`. Use o comando de status da biblioteca e busque uma nota conhecida e um PDF. Se falhar, reinstale o VSIX anterior compatível. Se houve mudança de esquema, valide o backup com `backend/backup.py restaurar` em uma pasta vazia antes de trocar a base. Nunca restaure sobre a biblioteca em uso.
 
 > **Migração v1 → v2 (`backend/002.sql`):** bancos v1 existentes são migrados automaticamente ao abrir com o novo backend, adicionando `item.archived_at` e `sync_file.active` (com índice único parcial para caminhos ativos) e preservando integralmente revisões, objetos, tags e vínculos. Faça backup antes de atualizar.
+
+> **Migração v2 → v3 (`backend/003.sql`):** bancos v2 são migrados automaticamente para v3 adicionando a tabela `citation_occurrence` e seus índices, sem alterar revisões, objetos, tags ou vínculos existentes. O backup (`backend/backup.py`) preserva integralmente os vínculos de citação por ocorrência.

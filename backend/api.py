@@ -111,6 +111,44 @@ class SearchRequest(BaseModel):
     limit: int = Field(default=5, ge=1, le=20)
 
 
+class CitationOccurrenceCreateRequest(BaseModel):
+    doc_path: str = Field(min_length=1, max_length=1024)
+    citation_key: str = Field(min_length=1, max_length=200)
+    source_item_id: Optional[str] = None
+    source_revision: Optional[int] = Field(default=None, ge=1)
+    source_kind: Optional[Literal['document', 'note']] = None
+    source_title: str = ''
+    source_relative_path: str = ''
+    page: Optional[int] = Field(default=None, ge=1)
+    excerpt: str = Field(min_length=1)
+    context: Optional[dict] = None
+    ocr: bool = False
+    extraction_mode: Optional[str] = None
+    anchor_prefix: str = ''
+    anchor_suffix: str = ''
+    anchor_sentence: str = ''
+    anchor_offset: int = Field(default=0, ge=0)
+    anchor_occurrence: int = Field(default=0, ge=0)
+
+
+class CitationOccurrenceUpdateRequest(BaseModel):
+    source_item_id: Optional[str] = None
+    source_revision: Optional[int] = Field(default=None, ge=1)
+    source_kind: Optional[Literal['document', 'note']] = None
+    source_title: Optional[str] = None
+    source_relative_path: Optional[str] = None
+    page: Optional[int] = Field(default=None, ge=1)
+    excerpt: Optional[str] = Field(default=None, min_length=1)
+    context: Optional[dict] = None
+    ocr: Optional[bool] = None
+    extraction_mode: Optional[str] = None
+    anchor_prefix: Optional[str] = None
+    anchor_suffix: Optional[str] = None
+    anchor_sentence: Optional[str] = None
+    anchor_offset: Optional[int] = Field(default=None, ge=0)
+    anchor_occurrence: Optional[int] = Field(default=None, ge=0)
+
+
 async def _read_bounded(upload: UploadFile, max_bytes: int) -> bytes:
     chunks = []
     total = 0
@@ -425,6 +463,49 @@ def create_app(data_dir=None, models_dir=None, encoder=None, reranker=None,
             doi=payload.doi,
             limit=payload.limit,
         )
+
+    @app.post('/v1/citations', status_code=201)
+    def create_citation(payload: CitationOccurrenceCreateRequest):
+        return service.create_citation_occurrence(
+            doc_path=payload.doc_path,
+            citation_key=payload.citation_key,
+            excerpt=payload.excerpt,
+            source_item_id=payload.source_item_id,
+            source_revision=payload.source_revision,
+            source_kind=payload.source_kind,
+            source_title=payload.source_title,
+            source_relative_path=payload.source_relative_path,
+            page=payload.page,
+            context=payload.context,
+            ocr=payload.ocr,
+            extraction_mode=payload.extraction_mode,
+            anchor_prefix=payload.anchor_prefix,
+            anchor_suffix=payload.anchor_suffix,
+            anchor_sentence=payload.anchor_sentence,
+            anchor_offset=payload.anchor_offset,
+            anchor_occurrence=payload.anchor_occurrence,
+        )
+
+    @app.get('/v1/citations')
+    def list_citations(
+        doc_path: Optional[str] = Query(default=None),
+        citation_key: Optional[str] = Query(default=None),
+        source_item_id: Optional[str] = Query(default=None),
+    ):
+        return service.list_citation_occurrences(
+            doc_path=doc_path,
+            citation_key=citation_key,
+            source_item_id=source_item_id,
+        )
+
+    @app.patch('/v1/citations/{occurrence_id}')
+    def update_citation(occurrence_id: str, payload: CitationOccurrenceUpdateRequest):
+        updates = payload.model_dump(exclude_unset=True)
+        return service.update_citation_occurrence(occurrence_id, updates)
+
+    @app.delete('/v1/citations/{occurrence_id}')
+    def delete_citation(occurrence_id: str):
+        return service.delete_citation_occurrence(occurrence_id)
 
     return app
 
