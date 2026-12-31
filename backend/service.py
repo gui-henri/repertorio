@@ -6,6 +6,7 @@ import re
 import sqlite3
 import threading
 import unicodedata
+from uuid import uuid4
 
 from catalog import associate_item, import_bytes
 from config import bootstrap_paths, get_settings
@@ -91,6 +92,95 @@ def _clean_tags(tag=None, tags=None):
             seen.add(clean)
             result.append(clean)
     return result
+
+
+_CITATION_SELECT_SQL = """SELECT co.id, co.doc_key, co.doc_path, co.citation_key, co.work_id,
+    co.source_item_id, co.source_revision_id, co.source_revision,
+    cr.number, i.archived_at, co.source_kind, co.source_title,
+    COALESCE(NULLIF(s.relative_path, ''), co.source_relative_path),
+    co.page, co.excerpt, co.context, co.ocr, co.extraction_mode,
+    co.anchor_prefix, co.anchor_suffix, co.anchor_sentence,
+    co.anchor_offset, co.anchor_occurrence, co.created_at, co.updated_at
+FROM citation_occurrence co
+LEFT JOIN item i ON i.id = co.source_item_id
+LEFT JOIN current_revision cr ON cr.item_id = co.source_item_id
+LEFT JOIN sync_file s ON s.item_id = co.source_item_id"""
+
+
+def _normalize_doc_path(doc_path):
+    if not isinstance(doc_path, str):
+        raise ValueError('Caminho do documento inválido.')
+    raw = unicodedata.normalize('NFC', doc_path.strip())
+    if not raw or len(raw) > 1024 or any(ord(c) < 32 for c in raw):
+        raise ValueError('Caminho do documento inválido.')
+    converted = raw.replace('\\', '/')
+    has_unc_prefix = len(converted) >= 3 and converted.startswith('//') and converted[2] != '/'
+    collapsed = re.sub(r'/+', '/', converted)
+    if has_unc_prefix and not collapsed.startswith('//'):
+        collapsed = '/' + collapsed
+    if len(collapsed) > 1 and not (len(collapsed) == 3 and collapsed[1:3] == ':/') and collapsed != '//':
+        collapsed = collapsed.rstrip('/')
+        if has_unc_prefix and not collapsed.startswith('//'):
+            collapsed = '/' + collapsed
+    if not collapsed:
+        raise ValueError('Caminho do documento inválido.')
+    return collapsed, collapsed.casefold()
+
+
+def _normalize_context(context):
+    if context is None:
+        return '{}'
+    if not isinstance(context, dict):
+        raise ValueError('Contexto deve ser um objeto JSON.')
+    return json.dumps(context, ensure_ascii=False)
+
+
+def _validate_positive_int_or_none(value, label):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f'{label} inválido.')
+    return value
+
+
+def _validate_non_negative_int(value, label):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f'{label} inválido.')
+    return value
+
+
+def _serialize_citation_row(row):
+    raw_ctx = row[15] or '{}'
+    parsed_ctx = json.loads(raw_ctx) if raw_ctx else {}
+    return {
+        'id': row[0],
+        'doc_key': row[1],
+        'doc_path': row[2],
+        'citation_key': row[3],
+        'work_id': row[4],
+        'source_item_id': row[5],
+        'source_revision_id': row[6],
+        'source_revision': row[7],
+        'source_current_revision': row[8],
+        'source_archived': row[9] is not None,
+        'source_kind': row[10],
+        'source_title': row[11],
+        'source_relative_path': row[12],
+        'page': row[13],
+        'excerpt': row[14],
+        'context': parsed_ctx if parsed_ctx else None,
+        'ocr': bool(row[16]),
+        'extraction_mode': row[17],
+        'anchor': {
+            'prefix': row[18],
+            'suffix': row[19],
+            'sentence': row[20],
+            'offset': row[21],
+            'occurrence': row[22],
+        },
+        'created_at': row[23],
+        'updated_at': row[24],
+    }
 
 
 class LibraryService:
@@ -1409,3 +1499,279 @@ class LibraryService:
         base_response['warning'] = top_warning
         base_response['results'] = results
         return base_response
+
+    def _resolve_citation_source(self, db, source_item_id, source_revision, source_kind=None,
+                                 source_title='', source_relative_path=''):
+        if source_kind is not None and source_kind not in ('document', 'note'):
+            raise ValueError('Tipo de fonte inválido. Use document ou note.')
+        item_id_clean = (source_item_id or '').strip() or None
+        rev_num = _validate_positive_int_or_none(source_revision, 'Revisão')
+        rel_override = (source_relative_path or '').strip()
+        if rel_override:
+            validate_path(rel_override)
+        if item_id_clean is None:
+            kind = source_kind or 'document'
+            return (
+                None,
+                None,
+                rev_num,
+                kind,
+                (source_title or '').strip(),
+                rel_override,
+            )
+        item_row = db.execute(
+            """SELECT i.kind, i.title, coalesce(s.relative_path, '')
+            FROM item i LEFT JOIN sync_file s ON s.item_id=i.id
+            WHERE i.id=?""",
+            (item_id_clean,),
+        ).fetchone()
+        if not item_row:
+            raise NotFoundError('Item de origem não encontrado.')
+        db_kind, db_title, db_rel_path = item_row
+        if db_kind not in ('document', 'note'):
+            raise ValueError('O item de origem precisa ser um documento ou uma nota.')
+        if source_kind is not None and source_kind != db_kind:
+            raise ValueError('Tipo de fonte incompatível com o item de origem.')
+        if rev_num is not None:
+            rev_row = db.execute(
+                'SELECT id, number FROM revision WHERE item_id=? AND number=?',
+                (item_id_clean, rev_num),
+            ).fetchone()
+            if not rev_row:
+                raise NotFoundError('Revisão de origem não encontrada.')
+            rev_id, resolved_rev = rev_row
+        else:
+            rev_row = db.execute(
+                'SELECT id, number FROM current_revision WHERE item_id=?',
+                (item_id_clean,),
+            ).fetchone()
+            rev_id, resolved_rev = (rev_row[0], rev_row[1]) if rev_row else (None, None)
+        resolved_kind = db_kind
+        resolved_title = (source_title or '').strip() or db_title or ''
+        resolved_rel_path = db_rel_path or rel_override or ''
+        return item_id_clean, rev_id, resolved_rev, resolved_kind, resolved_title, resolved_rel_path
+
+    def create_citation_occurrence(
+        self,
+        doc_path,
+        citation_key,
+        excerpt,
+        source_item_id=None,
+        source_revision=None,
+        source_kind=None,
+        source_title='',
+        source_relative_path='',
+        page=None,
+        context=None,
+        ocr=False,
+        extraction_mode=None,
+        anchor_prefix='',
+        anchor_suffix='',
+        anchor_sentence='',
+        anchor_offset=0,
+        anchor_occurrence=0,
+    ):
+        clean_path, doc_key = _normalize_doc_path(doc_path)
+        key_clean = (citation_key or '').strip()
+        if not key_clean:
+            raise ValueError('Chave bibliográfica é obrigatória.')
+        excerpt_clean = str(excerpt if excerpt is not None else '').strip()
+        if not excerpt_clean:
+            raise ValueError('Trecho da citação é obrigatório.')
+        page_val = _validate_positive_int_or_none(page, 'Página')
+        offset_val = _validate_non_negative_int(anchor_offset, 'Deslocamento da âncora')
+        occ_val = _validate_non_negative_int(anchor_occurrence, 'Índice de ocorrência')
+        context_json = _normalize_context(context)
+        ocr_flag = 1 if bool(ocr) else 0
+        occ_id = str(uuid4())
+
+        with self._open() as lib:
+            db = lib.db
+            work_row = db.execute(
+                'SELECT id FROM work WHERE citation_key=?', (key_clean,)
+            ).fetchone()
+            work_id = work_row[0] if work_row else None
+            (
+                resolved_item_id,
+                resolved_rev_id,
+                resolved_rev,
+                resolved_kind,
+                resolved_title,
+                resolved_rel_path,
+            ) = self._resolve_citation_source(
+                db,
+                source_item_id=source_item_id,
+                source_revision=source_revision,
+                source_kind=source_kind,
+                source_title=source_title,
+                source_relative_path=source_relative_path,
+            )
+            mode_clean = (extraction_mode or '').strip() or (
+                'OCR' if ocr_flag else ('nota' if resolved_kind == 'note' else 'texto')
+            )
+            with db:
+                db.execute(
+                    """INSERT INTO citation_occurrence(
+                        id, doc_key, doc_path, citation_key, work_id,
+                        source_item_id, source_revision_id, source_revision,
+                        source_kind, source_title, source_relative_path,
+                        page, excerpt, context, ocr, extraction_mode,
+                        anchor_prefix, anchor_suffix, anchor_sentence,
+                        anchor_offset, anchor_occurrence
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        occ_id, doc_key, clean_path, key_clean, work_id,
+                        resolved_item_id, resolved_rev_id, resolved_rev,
+                        resolved_kind, resolved_title, resolved_rel_path,
+                        page_val, excerpt_clean, context_json, ocr_flag, mode_clean,
+                        str(anchor_prefix or ''), str(anchor_suffix or ''), str(anchor_sentence or ''),
+                        offset_val, occ_val,
+                    ),
+                )
+            row = db.execute(
+                f'{_CITATION_SELECT_SQL} WHERE co.id=?', (occ_id,)
+            ).fetchone()
+            return _serialize_citation_row(row)
+
+    def list_citation_occurrences(self, doc_path=None, citation_key=None, source_item_id=None):
+        clauses = []
+        params = []
+        if doc_path is not None and str(doc_path).strip():
+            _clean_path, doc_key = _normalize_doc_path(doc_path)
+            clauses.append('co.doc_key=?')
+            params.append(doc_key)
+        if citation_key is not None and str(citation_key).strip():
+            clauses.append('co.citation_key=?')
+            params.append(str(citation_key).strip())
+        if source_item_id is not None and str(source_item_id).strip():
+            clauses.append('co.source_item_id=?')
+            params.append(str(source_item_id).strip())
+        where = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+        with self._open() as lib:
+            rows = lib.db.execute(
+                f"""{_CITATION_SELECT_SQL}{where}
+                ORDER BY co.anchor_offset ASC, co.created_at ASC, co.id ASC""",
+                tuple(params),
+            ).fetchall()
+            citations = [_serialize_citation_row(row) for row in rows]
+            return {'total': len(citations), 'citations': citations}
+
+    def update_citation_occurrence(self, occurrence_id, updates):
+        occ_id = (occurrence_id or '').strip()
+        if not occ_id:
+            raise ValueError('Identificador da ocorrência inválido.')
+        with self._open() as lib:
+            db = lib.db
+            existing = db.execute(
+                """SELECT source_item_id, source_revision_id, source_revision,
+                    source_kind, source_title, source_relative_path,
+                    page, excerpt, context, ocr, extraction_mode,
+                    anchor_prefix, anchor_suffix, anchor_sentence,
+                    anchor_offset, anchor_occurrence
+                FROM citation_occurrence WHERE id=?""",
+                (occ_id,),
+            ).fetchone()
+            if not existing:
+                raise NotFoundError('Ocorrência de citação não encontrada.')
+            (
+                cur_item_id, cur_rev_id, cur_rev,
+                cur_kind, cur_title, cur_rel_path,
+                cur_page, cur_excerpt, cur_context, cur_ocr, cur_mode,
+                cur_prefix, cur_suffix, cur_sentence,
+                cur_offset, cur_occurrence,
+            ) = existing
+
+            if 'source_item_id' in updates or 'source_revision' in updates or 'source_kind' in updates:
+                next_item_id = updates['source_item_id'] if 'source_item_id' in updates else cur_item_id
+                next_rev = updates['source_revision'] if 'source_revision' in updates else (
+                    None if ('source_item_id' in updates and updates['source_item_id'] != cur_item_id) else cur_rev
+                )
+                next_kind = updates['source_kind'] if 'source_kind' in updates else (
+                    None if ('source_item_id' in updates and updates['source_item_id'] != cur_item_id) else cur_kind
+                )
+                next_title = updates['source_title'] if 'source_title' in updates else (
+                    '' if ('source_item_id' in updates and updates['source_item_id'] != cur_item_id) else cur_title
+                )
+                next_rel_path = updates['source_relative_path'] if 'source_relative_path' in updates else (
+                    '' if ('source_item_id' in updates and updates['source_item_id'] != cur_item_id) else cur_rel_path
+                )
+                (
+                    cur_item_id, cur_rev_id, cur_rev,
+                    cur_kind, cur_title, cur_rel_path,
+                ) = self._resolve_citation_source(
+                    db,
+                    source_item_id=next_item_id,
+                    source_revision=next_rev,
+                    source_kind=next_kind,
+                    source_title=next_title,
+                    source_relative_path=next_rel_path,
+                )
+            else:
+                if 'source_title' in updates and updates['source_title'] is not None:
+                    cur_title = str(updates['source_title']).strip()
+                if 'source_relative_path' in updates and updates['source_relative_path'] is not None:
+                    rel_clean = str(updates['source_relative_path']).strip()
+                    if rel_clean:
+                        validate_path(rel_clean)
+                    cur_rel_path = rel_clean
+
+            if 'page' in updates:
+                cur_page = _validate_positive_int_or_none(updates['page'], 'Página')
+            if 'excerpt' in updates:
+                excerpt_clean = str(updates['excerpt'] if updates['excerpt'] is not None else '').strip()
+                if not excerpt_clean:
+                    raise ValueError('Trecho da citação é obrigatório.')
+                cur_excerpt = excerpt_clean
+            if 'context' in updates:
+                cur_context = _normalize_context(updates['context'])
+            if 'ocr' in updates and updates['ocr'] is not None:
+                cur_ocr = 1 if bool(updates['ocr']) else 0
+            if 'extraction_mode' in updates and updates['extraction_mode'] is not None:
+                mode_clean = str(updates['extraction_mode']).strip()
+                if mode_clean:
+                    cur_mode = mode_clean
+            if 'anchor_prefix' in updates and updates['anchor_prefix'] is not None:
+                cur_prefix = str(updates['anchor_prefix'])
+            if 'anchor_suffix' in updates and updates['anchor_suffix'] is not None:
+                cur_suffix = str(updates['anchor_suffix'])
+            if 'anchor_sentence' in updates and updates['anchor_sentence'] is not None:
+                cur_sentence = str(updates['anchor_sentence'])
+            if 'anchor_offset' in updates and updates['anchor_offset'] is not None:
+                cur_offset = _validate_non_negative_int(updates['anchor_offset'], 'Deslocamento da âncora')
+            if 'anchor_occurrence' in updates and updates['anchor_occurrence'] is not None:
+                cur_occurrence = _validate_non_negative_int(updates['anchor_occurrence'], 'Índice de ocorrência')
+
+            with db:
+                db.execute(
+                    """UPDATE citation_occurrence SET
+                        source_item_id=?, source_revision_id=?, source_revision=?,
+                        source_kind=?, source_title=?, source_relative_path=?,
+                        page=?, excerpt=?, context=?, ocr=?, extraction_mode=?,
+                        anchor_prefix=?, anchor_suffix=?, anchor_sentence=?,
+                        anchor_offset=?, anchor_occurrence=?,
+                        updated_at=CURRENT_TIMESTAMP
+                    WHERE id=?""",
+                    (
+                        cur_item_id, cur_rev_id, cur_rev,
+                        cur_kind, cur_title, cur_rel_path,
+                        cur_page, cur_excerpt, cur_context, cur_ocr, cur_mode,
+                        cur_prefix, cur_suffix, cur_sentence,
+                        cur_offset, cur_occurrence,
+                        occ_id,
+                    ),
+                )
+            row = db.execute(
+                f'{_CITATION_SELECT_SQL} WHERE co.id=?', (occ_id,)
+            ).fetchone()
+            return _serialize_citation_row(row)
+
+    def delete_citation_occurrence(self, occurrence_id):
+        occ_id = (occurrence_id or '').strip()
+        if not occ_id:
+            raise ValueError('Identificador da ocorrência inválido.')
+        with self._open() as lib:
+            with lib.db:
+                cur = lib.db.execute('DELETE FROM citation_occurrence WHERE id=?', (occ_id,))
+            if cur.rowcount == 0:
+                raise NotFoundError('Ocorrência de citação não encontrada.')
+            return {'deleted': True, 'id': occ_id}

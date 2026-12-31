@@ -1,4 +1,4 @@
-# Biblioteca pessoal · esquema v2
+# Biblioteca pessoal · esquema v3
 
 A biblioteca é individual. Cada dispositivo pode cadastrar várias pastas. A pasta cadastrada recebe um identificador opaco e o cliente transmite apenas caminhos relativos. O identificador não é uma credencial.
 
@@ -23,7 +23,7 @@ python -B repertorio/backend/test_library.py -v
 python -B repertorio/backend/library.py "$HOME/repertorio-dados"
 ```
 
-O segundo comando cria ou reabre library.db e objects/. Não publica serviços. O esquema `001.sql` só é aplicado a um banco vazio e `002.sql` migra bancos v1 para v2 preservando histórico, objetos, vínculos e avançando `user_version`.
+O segundo comando cria ou reabre library.db e objects/. Não publica serviços. O esquema `001.sql` só é aplicado a um banco vazio, `002.sql` migra bancos v1 para v2 e `003.sql` migra bancos v2 para v3 (adicionando `citation_occurrence`), preservando histórico, objetos, vínculos e avançando `user_version`.
 
 ## Contrato da importação
 
@@ -88,3 +88,25 @@ PYTHONPATH=backend .venv/bin/python -B -X utf8 backend/relevance_eval.py --synth
 ```
 
 Consulte [docs/avaliacao-relevancia.md](../docs/avaliacao-relevancia.md) para execução com modelos ONNX reais, acervos privados fora do Git e fluxo de revisão humana.
+
+## Vínculos de citação por ocorrência (`citation_occurrence`)
+
+Ao inserir uma citação em Markdown (`[@chave]`), Typst (`@chave`) ou LaTeX (`\cite{chave}`), a extensão preserva a sintaxe padrão no texto e persiste os metadados da passagem escolhida na tabela `citation_occurrence` (`backend/003.sql`), incluindo revisão (`source_revision` / `source_revision_id`), página física (`page`), trecho (`excerpt`), contexto (`context` JSON), origem OCR (`ocr` e `extraction_mode`) e âncora textual (`anchor_prefix`, `anchor_suffix`, `anchor_sentence`, `anchor_offset`, `anchor_occurrence`).
+
+Endpoints autenticáveis em `/v1/citations`:
+
+- `POST /v1/citations`: cria uma ocorrência vinculada (normalizando `doc_path` em `doc_key` para tolerar barras/caixa).
+- `GET /v1/citations`: lista ocorrências filtrando por `doc_path`, `citation_key` e/ou `source_item_id`, refletindo ao vivo `source_current_revision`, `source_archived` e `source_relative_path`.
+- `PATCH /v1/citations/{occurrence_id}`: reconfirma âncora ou revincula a ocorrência a outra revisão/trecho.
+- `DELETE /v1/citations/{occurrence_id}`: remove o vínculo da ocorrência.
+
+No VS Code, o hover exibe metadados da obra e do trecho vinculado (com conteúdo externo isolado em `MarkdownString` não confiável e links de ação restritos aos comandos explícitos), permite abrir o PDF na página exata (`#page=N` da revisão vinculada) e sinaliza vínculos incertos como diagnóstico (`vinculo-citacao-incerto`) quando o contexto muda, duplica, fica ambíguo, a fonte é arquivada ou recebe revisão mais nova.
+
+### Como reproduzir os testes de regressão
+
+```bash
+.venv/bin/python -B -X utf8 -m unittest backend.test_library backend.test_api.CitationOccurrenceApiTests -v
+PATH="$PWD/.venv/bin:$PATH" REPERTORIO_TEST_PYTHON="$PWD/.venv/bin/python" node --test extensao/test_extension.js
+```
+
+Os testes cobrem migração v1 → v3 e v2 → v3 com backup/restauração, CRUD/normalização/auth em `/v1/citations`, distinção de duas citações da mesma obra após reabrir/editar/trocar ordem, preservação da sintaxe padrão em Markdown/Typst/LaTeX, detecção de vínculos incertos e abertura de URL de PDF com `#page=N`.

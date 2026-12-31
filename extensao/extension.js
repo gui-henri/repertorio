@@ -13,10 +13,17 @@ const {
   formatClaimVerificationMarkdown,
   formatEvidenceMarkdown,
   formatScore,
-  formatWorkHover,
   isFreeWritingPath,
   slugifyTitle,
 } = require('./core');
+const {
+  buildCitationAnchor,
+  buildPdfPageOpenTarget,
+  docPathKey,
+  findCitationAtOffset,
+  formatCitationHoverParts,
+  resolveDocumentCitations,
+} = require('./citations');
 const { extractCitations, extractSentenceAt, lintDocument } = require('./linter');
 const { LocalEngine, resolvePaths } = require('./localServer');
 const { isInsideOrEqual, loadState, syncFolder, validateWatchDir } = require('./sync');
@@ -24,6 +31,7 @@ const { isInsideOrEqual, loadState, syncFolder, validateWatchDir } = require('./
 const TOKEN_SECRET_KEY = 'repertorio.apiToken';
 const EVIDENCE_SCHEME = 'repertorio-evidence';
 const WORKS_TTL_MS = 60 * 1000;
+const CITATIONS_TTL_MS = 30 * 1000;
 
 let activeEngine = null;
 
@@ -148,6 +156,31 @@ function activate(ctx) {
     return worksCache;
   }
 
+  // Cache leve de vínculos de citações por documento
+  const citationsCache = new Map();
+  function invalidateCitationsCache(filePath = null) {
+    if (!filePath) {
+      citationsCache.clear();
+      return;
+    }
+    citationsCache.delete(docPathKey(filePath));
+  }
+
+  async function loadDocumentCitations(filePath, force = false) {
+    if (!filePath) return [];
+    const cacheKey = docPathKey(filePath);
+    const now = Date.now();
+    const cached = citationsCache.get(cacheKey);
+    if (!force && cached && now - cached.at < CITATIONS_TTL_MS) {
+      return cached.list;
+    }
+    const { client: c } = await ensureApiReady();
+    const data = await c.listCitationOccurrences({ docPath: filePath });
+    const list = data.citations || [];
+    citationsCache.set(cacheKey, { at: now, list });
+    return list;
+  }
+
   // Visualizador virtual somente leitura de evidências
   const evidenceStore = new Map();
   let evidenceSeq = 0;
@@ -220,20 +253,70 @@ function activate(ctx) {
     }
   }
 
-  // Hover em citações @chave e \cite{chave}
+  // Hover em citações @chave, [@chave] e \cite{chave} com trecho vinculado
   const selector = ['**/*.typ', '**/*.tex', '**/*.md'].map(pattern => ({ scheme: 'file', pattern }));
+  const HOVER_ENABLED_COMMANDS = [
+    'repertorio.openCitationPdf',
+    'repertorio.previewCitationOccurrence',
+    'repertorio.rebindCitation',
+  ];
+  const makeCommandUri = (command, args) => {
+    const encoded = encodeURIComponent(JSON.stringify([args]))
+      .replace(/\(/g, '%28')
+      .replace(/\)/g, '%29');
+    return `command:${command}?${encoded}`;
+  };
+
+  async function resolveStoredOccurrence(args) {
+    if (!args) return null;
+    if (args.docPath && args.occurrenceId) {
+      const list = await loadDocumentCitations(args.docPath, false).catch(() => []);
+      const found = list.find(r => r.id === args.occurrenceId);
+      if (found) return found;
+    }
+    if (args.id && args.citation_key && args.excerpt) return args;
+    return null;
+  }
+
   sub(v.languages.registerHoverProvider(selector, {
     async provideHover(doc, pos) {
-      const range = doc.getWordRangeAtPosition(pos, /[a-zA-Z0-9_.:-]+/);
-      if (!range) return undefined;
-      const prefix = doc.lineAt(pos.line).text.slice(0, range.start.character);
-      if (!/(?:@|\\cite\{)$/.test(prefix)) return undefined;
-      const key = doc.getText(range);
+      const text = doc.getText();
+      const occ = findCitationAtOffset(text, doc.fileName, doc.offsetAt(pos));
+      if (!occ) return undefined;
+      const hoverRange = new v.Range(doc.positionAt(occ.hoverStart), doc.positionAt(occ.hoverEnd));
       try {
-        const cache = await loadWorks();
-        const work = cache.byKey.get(key);
-        if (!work) return undefined;
-        return new v.Hover(new v.MarkdownString(formatWorkHover(work)), range);
+        const [cache, storedList] = await Promise.all([
+          loadWorks().catch(() => ({ byKey: new Map() })),
+          loadDocumentCitations(doc.fileName).catch(() => []),
+        ]);
+        const work = cache.byKey.get(occ.key) || null;
+        const resolved = resolveDocumentCitations(text, doc.fileName, storedList);
+        const match = resolved.byKeyOffset.get(`${occ.key}:${occ.offset}`) || null;
+        if (!work && !(match && match.record)) return undefined;
+
+        const commandUris = {};
+        if (match && match.record) {
+          const minimalRef = { docPath: doc.fileName, occurrenceId: match.record.id };
+          commandUris.openPdf = makeCommandUri('repertorio.openCitationPdf', minimalRef);
+          commandUris.preview = makeCommandUri('repertorio.previewCitationOccurrence', minimalRef);
+        }
+        commandUris.rebind = makeCommandUri('repertorio.rebindCitation', {
+          docPath: doc.fileName,
+          offset: occ.offset,
+          citationKey: occ.key,
+          occurrenceId: match && match.record ? match.record.id : null,
+        });
+
+        const parts = formatCitationHoverParts({ work, match, commandUris });
+        const contentMd = new v.MarkdownString(parts.contentMarkdown);
+        contentMd.isTrusted = false;
+        const contents = [contentMd];
+        if (parts.actionsMarkdown) {
+          const actionsMd = new v.MarkdownString(parts.actionsMarkdown);
+          actionsMd.isTrusted = { enabledCommands: HOVER_ENABLED_COMMANDS };
+          contents.push(actionsMd);
+        }
+        return new v.Hover(contents, hoverRange);
       } catch {
         return undefined;
       }
@@ -337,6 +420,7 @@ function activate(ctx) {
         suppressConfigRestart = false;
       }
       worksCache = { at: 0, byKey: new Map(), list: [] };
+      invalidateCitationsCache();
       await engine.stop();
       await showStatusQuickPick();
     } else {
@@ -349,6 +433,7 @@ function activate(ctx) {
 
   cmd('restartEngine', async () => {
     worksCache = { at: 0, byKey: new Map(), list: [] };
+    invalidateCitationsCache();
     if (getConfig().mode === 'local') {
       await ui.withProgress(
         { location: v.ProgressLocation.Notification, title: 'Reiniciando motor local Repertório…' },
@@ -392,6 +477,7 @@ function activate(ctx) {
     }
 
     worksCache = { at: 0, byKey: new Map(), list: [] };
+    invalidateCitationsCache();
     await engine.stop();
     await showStatusQuickPick();
   });
@@ -436,7 +522,9 @@ function activate(ctx) {
         }
       }
       worksCache = { at: 0, byKey: new Map(), list: [] };
+      invalidateCitationsCache();
       await updateStatusBar({ silent: true });
+      await refreshAllOpenCitationDiagnostics({ force: true });
       if (errors.length) {
         await ui.showWarningMessage(
           `Importados ${okCount}/${picked.length}. Erros: ${errors.join(' | ')}`,
@@ -463,12 +551,14 @@ function activate(ctx) {
     if (!token || !token.trim()) return;
     await ctx.secrets.store(TOKEN_SECRET_KEY, token.trim());
     worksCache = { at: 0, byKey: new Map(), list: [] };
+    invalidateCitationsCache();
     await updateStatusBar({ silent: false });
   });
 
   cmd('clearToken', async () => {
     await ctx.secrets.delete(TOKEN_SECRET_KEY);
     worksCache = { at: 0, byKey: new Map(), list: [] };
+    invalidateCitationsCache();
     ui.showInformationMessage('Credencial da API removida do SecretStorage.');
     await updateStatusBar({ silent: true });
   });
@@ -562,7 +652,9 @@ function activate(ctx) {
       const archived = values.filter(r => r.status === 'arquivado').length;
       if (sent + moved + restored + archived > 0) {
         worksCache = { at: 0, byKey: new Map(), list: [] };
+        invalidateCitationsCache();
         await updateStatusBar({ silent: true });
+        await refreshAllOpenCitationDiagnostics({ force: true });
         if (!silent) {
           ui.showInformationMessage(
             `Biblioteca: ${sent} enviado(s), ${moved} movido(s), ${restored} restaurado(s), ${archived} arquivado(s).`,
@@ -706,7 +798,31 @@ function activate(ctx) {
       const cite = formatCitation(picked.hit.citation_key, editor.document.fileName);
       const pos = editor.selection.end;
       const before = editor.document.lineAt(pos.line).text.slice(0, pos.character);
-      await editor.edit(b => b.insert(pos, (before && !/\s$/.test(before) ? ' ' : '') + cite));
+      const needsSpace = Boolean(before && !/\s$/.test(before));
+      const insertedOffset = editor.document.offsetAt(pos) + (needsSpace ? 1 : 0);
+      const edited = await editor.edit(b => b.insert(pos, (needsSpace ? ' ' : '') + cite));
+      if (edited) {
+        try {
+          const { client: c } = await ensureApiReady();
+          const anchor = buildCitationAnchor(
+            editor.document.getText(),
+            editor.document.fileName,
+            insertedOffset,
+            picked.hit.citation_key,
+          );
+          await c.createCitationOccurrence({
+            docPath: editor.document.fileName,
+            citationKey: picked.hit.citation_key,
+            hit: picked.hit,
+            anchor,
+          });
+          invalidateCitationsCache(editor.document.fileName);
+          await refreshCitationDiagnostics(editor.document, { force: true });
+        } catch (err) {
+          output.appendLine(`[citations] falha ao vincular trecho: ${err && err.message || err}`);
+          ui.showWarningMessage(`Citação inserida, mas não foi possível persistir o vínculo com o trecho: ${err && err.message || err}`);
+        }
+      }
     }
   }
 
@@ -883,7 +999,9 @@ function activate(ctx) {
       }
       if (changed) {
         worksCache = { at: 0, byKey: new Map(), list: [] };
+        invalidateCitationsCache();
         await updateStatusBar({ silent: true });
+        await refreshAllOpenCitationDiagnostics({ force: true });
       }
     } catch (err) {
       if (!silent) ui.showErrorMessage(`Sincronização falhou: ${err && err.message || err}`);
@@ -1008,12 +1126,362 @@ function activate(ctx) {
         }
       }
       worksCache = { at: 0, byKey: new Map(), list: [] };
+      invalidateCitationsCache();
       await updateStatusBar({ silent: true });
+      await refreshAllOpenCitationDiagnostics({ force: true });
       const suffix = wroteFile ? ' Arquivo recriado na biblioteca local.' : '';
       ui.showInformationMessage(`Item restaurado: ${restored.title || restored.relative_path}.${suffix}`);
     } catch (err) {
       ui.showErrorMessage(`Falha ao restaurar item arquivado: ${err && err.message || err}`);
     }
+  });
+
+  // Diagnósticos de vínculos incertos de citações
+  const citationDiag = v.languages.createDiagnosticCollection('repertorio-citations');
+  sub(citationDiag);
+  const citationDiagTimers = new Map();
+
+  async function refreshCitationDiagnostics(doc, { force = false } = {}) {
+    if (!isReviewableDoc(doc)) return [];
+    let storedList;
+    try {
+      storedList = await loadDocumentCitations(doc.fileName, force);
+    } catch {
+      return [];
+    }
+    if (!storedList.length) {
+      citationDiag.delete(doc.uri);
+      return [];
+    }
+    const resolved = resolveDocumentCitations(doc.getText(), doc.fileName, storedList);
+    const out = [];
+    for (const item of resolved.occurrences) {
+      if (!item.uncertain || !item.warning) continue;
+      const range = new v.Range(doc.positionAt(item.occurrence.hoverStart), doc.positionAt(item.occurrence.hoverEnd));
+      const d = new v.Diagnostic(range, item.warning, v.DiagnosticSeverity.Warning);
+      d.source = 'Repertório';
+      d.code = 'vinculo-citacao-incerto';
+      out.push(d);
+    }
+    citationDiag.set(doc.uri, out);
+    return out;
+  }
+
+  function scheduleCitationDiagnostics(doc) {
+    if (!isReviewableDoc(doc)) return;
+    const key = doc.uri.toString();
+    const prev = citationDiagTimers.get(key);
+    if (prev) clearTimeout(prev);
+    citationDiagTimers.set(key, setTimeout(() => {
+      citationDiagTimers.delete(key);
+      refreshCitationDiagnostics(doc, { force: false });
+    }, 900));
+  }
+
+  async function refreshAllOpenCitationDiagnostics({ force = true } = {}) {
+    const docs = v.workspace.textDocuments || [];
+    await Promise.all(docs.filter(isReviewableDoc).map(doc => refreshCitationDiagnostics(doc, { force })));
+  }
+
+  sub({
+    dispose: () => {
+      for (const timer of citationDiagTimers.values()) clearTimeout(timer);
+      citationDiagTimers.clear();
+    },
+  });
+
+  cmd('openCitationPdf', async args => {
+    const record = await resolveStoredOccurrence(args);
+    if (!record) {
+      ui.showWarningMessage('Não foi possível localizar o vínculo desta citação.');
+      return;
+    }
+    try {
+      const libPaths = currentLibraryPaths();
+      const rel = typeof record.source_relative_path === 'string' ? record.source_relative_path : '';
+      let localFilePath = '';
+      if (libPaths.libraryRoot && rel) {
+        const resolvedRoot = path.resolve(libPaths.libraryRoot);
+        const candidate = path.resolve(resolvedRoot, ...rel.split('/'));
+        if (isInsideOrEqual(resolvedRoot, candidate)) {
+          localFilePath = candidate;
+        } else {
+          output.appendLine(`[citations] caminho de origem recusado fora da biblioteca: ${rel}`);
+        }
+      }
+
+      if (record.source_kind === 'note') {
+        if (localFilePath && fs.existsSync(localFilePath)) {
+          const doc = await v.workspace.openTextDocument(v.Uri.file(localFilePath));
+          await ui.showTextDocument(doc);
+          return;
+        }
+        await openEvidencePreview({
+          kind: 'note',
+          title: record.source_title || 'Nota vinculada',
+          citation_key: record.citation_key,
+          revision: record.source_revision,
+          relative_path: rel,
+          text: record.excerpt,
+          context: record.context || null,
+        }, '', 'notes');
+        return;
+      }
+
+      const { client: c, info, mode } = await ensureApiReady();
+      const pageNum = (typeof record.page === 'number' && Number.isInteger(record.page) && record.page >= 1)
+        ? record.page
+        : null;
+      const revNum = (typeof record.source_revision === 'number' && Number.isInteger(record.source_revision) && record.source_revision >= 1)
+        ? record.source_revision
+        : null;
+      let target = null;
+
+      if (mode === 'local' && info && info.url && record.source_item_id && revNum != null) {
+        target = buildPdfPageOpenTarget({
+          mode: 'local',
+          baseUrl: info.url,
+          itemId: record.source_item_id,
+          revision: revNum,
+          page: pageNum,
+          localFilePath,
+        });
+      }
+
+      if (!target && record.source_item_id && revNum != null) {
+        try {
+          const content = await c.getVersionContent(record.source_item_id, revNum);
+          const cacheDir = path.join(ctx.globalStorageUri.fsPath, 'pdf-cache');
+          fs.mkdirSync(cacheDir, { recursive: true });
+          const safeId = String(record.source_item_id).replace(/[^a-zA-Z0-9_-]/g, '_');
+          const cachedPdf = path.join(cacheDir, `${safeId}-v${revNum}.pdf`);
+          fs.writeFileSync(cachedPdf, content.bytes);
+          target = buildPdfPageOpenTarget({
+            mode: 'remote',
+            localFilePath: cachedPdf,
+            page: pageNum,
+          });
+        } catch (err) {
+          output.appendLine(`[citations] falha ao baixar revisão do PDF: ${err && err.message || err}`);
+        }
+      }
+
+      if (!target && localFilePath && fs.existsSync(localFilePath)) {
+        target = buildPdfPageOpenTarget({
+          mode: 'remote',
+          localFilePath,
+          page: pageNum,
+        });
+      }
+
+      if (!target) {
+        ui.showWarningMessage('Não foi possível localizar o PDF vinculado a esta citação.');
+        return;
+      }
+
+      await v.env.openExternal(v.Uri.parse(target.url));
+      const revText = revNum != null ? ` (v${revNum})` : '';
+      const pageText = pageNum != null ? `, p. ${pageNum}` : '';
+      ui.showInformationMessage(`Abrindo "${record.source_title || record.citation_key}"${revText}${pageText}.`);
+    } catch (err) {
+      ui.showErrorMessage(`Falha ao abrir PDF vinculado: ${err && err.message || err}`);
+    }
+  });
+
+  cmd('previewCitationOccurrence', async args => {
+    const record = await resolveStoredOccurrence(args);
+    if (!record) {
+      ui.showWarningMessage('Não foi possível localizar o vínculo desta citação.');
+      return;
+    }
+    let warning = null;
+    if (args && args.docPath) {
+      try {
+        const doc = await v.workspace.openTextDocument(v.Uri.file(args.docPath));
+        const storedList = await loadDocumentCitations(doc.fileName, false);
+        const resolved = resolveDocumentCitations(doc.getText(), doc.fileName, storedList);
+        const match = resolved.occurrences.find(o => o.record && o.record.id === record.id);
+        warning = match ? match.warning : null;
+      } catch {
+        warning = null;
+      }
+    }
+    await openEvidencePreview({
+      kind: record.source_kind || 'document',
+      title: record.source_title || record.citation_key || 'Trecho vinculado',
+      citation_key: record.citation_key,
+      page: record.page,
+      ocr: Boolean(record.ocr),
+      extraction_mode: record.extraction_mode,
+      revision: record.source_revision,
+      relative_path: record.source_relative_path || '',
+      text: record.excerpt || '',
+      context: record.context || null,
+      warning,
+    }, '', 'hybrid');
+  });
+
+  cmd('rebindCitation', async args => {
+    const editor = ui.activeTextEditor;
+    const targetDocPath = (args && args.docPath) || (editor ? editor.document.fileName : '');
+    if (!targetDocPath) {
+      ui.showInformationMessage('Abra um arquivo .md, .typ ou .tex com uma citação para vincular.');
+      return;
+    }
+    const doc = (editor && docPathKey(editor.document.fileName) === docPathKey(targetDocPath))
+      ? editor.document
+      : await v.workspace.openTextDocument(v.Uri.file(targetDocPath));
+    const offset = (args && typeof args.offset === 'number')
+      ? args.offset
+      : (editor ? editor.document.offsetAt(editor.selection.active) : 0);
+    const text = doc.getText();
+    const occ = findCitationAtOffset(text, doc.fileName, offset);
+    const citationKey = (args && args.citationKey) || (occ ? occ.key : '');
+    if (!citationKey) {
+      ui.showInformationMessage('Posicione o cursor sobre uma citação (@chave ou \\cite{chave}).');
+      return;
+    }
+
+    try {
+      const { client: c } = await ensureApiReady();
+      const storedList = await loadDocumentCitations(doc.fileName, true);
+      const resolved = resolveDocumentCitations(text, doc.fileName, storedList);
+      const match = occ ? resolved.byKeyOffset.get(`${occ.key}:${occ.offset}`) : null;
+      let existingRecord = match && match.record ? match.record : null;
+      if (!existingRecord && args && args.occurrenceId) {
+        existingRecord = storedList.find(r => r.id === args.occurrenceId) || null;
+      }
+
+      const actions = [];
+      if (existingRecord && occ) {
+        actions.push({ label: '$(check) Reconfirmar vínculo neste local', id: 'confirm' });
+      }
+      actions.push({ label: '$(search) Buscar e vincular outro trecho desta obra', id: 'search' });
+      if (existingRecord) {
+        actions.push({ label: '$(trash) Remover vínculo desta ocorrência', id: 'delete' });
+      }
+
+      const chosen = await ui.showQuickPick(actions, {
+        title: `Repertório · Vínculo de @${citationKey}`,
+        placeHolder: existingRecord
+          ? `Atual: ${existingRecord.source_title || citationKey}${existingRecord.page != null ? ` · p. ${existingRecord.page}` : ''}`
+          : 'Nenhum trecho vinculado a esta ocorrência',
+      });
+      if (!chosen) return;
+
+      if (chosen.id === 'confirm' && existingRecord && occ) {
+        const anchor = buildCitationAnchor(text, doc.fileName, occ.offset, citationKey);
+        await c.updateCitationOccurrence(existingRecord.id, {
+          anchor_prefix: anchor.prefix,
+          anchor_suffix: anchor.suffix,
+          anchor_sentence: anchor.sentence,
+          anchor_offset: anchor.offset,
+          anchor_occurrence: anchor.occurrence,
+        });
+        ui.showInformationMessage(`Vínculo de @${citationKey} reconfirmado neste local.`);
+      } else if (chosen.id === 'delete' && existingRecord) {
+        await c.deleteCitationOccurrence(existingRecord.id);
+        ui.showInformationMessage(`Vínculo da ocorrência de @${citationKey} removido.`);
+      } else if (chosen.id === 'search') {
+        const cfg = getConfig();
+        const query = await ui.showInputBox({
+          title: `Repertório · Buscar trecho em @${citationKey}`,
+          prompt: 'Digite palavras-chave para localizar a passagem correta nesta obra.',
+          value: occ ? occ.sentence : '',
+        });
+        if (!query || !query.trim()) return;
+        const res = await c.search({
+          query: query.trim(),
+          mode: cfg.defaultSearchMode,
+          scope: 'all',
+          citationKey,
+          limit: cfg.searchLimit,
+        });
+        const hits = res.results || [];
+        if (!hits.length) {
+          ui.showWarningMessage(`Nenhum trecho encontrado para @${citationKey}.`);
+          return;
+        }
+        const picked = await ui.showQuickPick(
+          hits.map(hit => {
+            const meta = [];
+            if (hit.revision != null) meta.push(`v${hit.revision}`);
+            if (hit.page != null) meta.push(`p. ${hit.page}`);
+            meta.push(hit.ocr ? 'OCR' : (hit.extraction_mode || 'texto'));
+            return {
+              label: `${hit.kind === 'note' ? '$(note)' : '$(file-pdf)'} ${hit.title || citationKey}`,
+              description: meta.join(' · '),
+              detail: String(hit.text || '').replace(/\s+/g, ' ').slice(0, 220),
+              hit,
+            };
+          }),
+          {
+            title: `Repertório · Escolher trecho para @${citationKey}`,
+            matchOnDescription: true,
+            matchOnDetail: true,
+          },
+        );
+        if (!picked) return;
+        const anchor = buildCitationAnchor(text, doc.fileName, occ ? occ.offset : offset, citationKey);
+        if (existingRecord) {
+          await c.updateCitationOccurrence(existingRecord.id, {
+            source_item_id: picked.hit.item_id || null,
+            source_revision: picked.hit.revision != null ? picked.hit.revision : null,
+            source_kind: picked.hit.kind || 'document',
+            source_title: picked.hit.title || '',
+            source_relative_path: picked.hit.relative_path || '',
+            page: picked.hit.page != null ? picked.hit.page : null,
+            excerpt: picked.hit.text || '',
+            context: picked.hit.context || null,
+            ocr: Boolean(picked.hit.ocr),
+            extraction_mode: picked.hit.extraction_mode || (picked.hit.ocr ? 'OCR' : 'texto'),
+            anchor_prefix: anchor.prefix,
+            anchor_suffix: anchor.suffix,
+            anchor_sentence: anchor.sentence,
+            anchor_offset: anchor.offset,
+            anchor_occurrence: anchor.occurrence,
+          });
+        } else {
+          await c.createCitationOccurrence({
+            docPath: doc.fileName,
+            citationKey,
+            hit: picked.hit,
+            anchor,
+          });
+        }
+        ui.showInformationMessage(`Trecho vinculado a @${citationKey}${picked.hit.page != null ? ` (p. ${picked.hit.page})` : ''}.`);
+      }
+
+      invalidateCitationsCache(doc.fileName);
+      await refreshCitationDiagnostics(doc, { force: true });
+    } catch (err) {
+      ui.showErrorMessage(`Falha ao atualizar vínculo da citação: ${err && err.message || err}`);
+    }
+  });
+
+  cmd('openCitationAtCursor', async () => {
+    const editor = ui.activeTextEditor;
+    if (!editor || !isReviewableDoc(editor.document)) {
+      ui.showInformationMessage('Abra um arquivo .md, .typ ou .tex e posicione o cursor em uma citação.');
+      return;
+    }
+    const text = editor.document.getText();
+    const occ = findCitationAtOffset(text, editor.document.fileName, editor.document.offsetAt(editor.selection.active));
+    if (!occ) {
+      ui.showInformationMessage('Nenhuma citação encontrada sob o cursor.');
+      return;
+    }
+    const storedList = await loadDocumentCitations(editor.document.fileName, true).catch(() => []);
+    const resolved = resolveDocumentCitations(text, editor.document.fileName, storedList);
+    const match = resolved.byKeyOffset.get(`${occ.key}:${occ.offset}`);
+    if (!match || !match.record) {
+      ui.showInformationMessage(`A citação @${occ.key} ainda não possui trecho vinculado.`);
+      return;
+    }
+    await v.commands.executeCommand('repertorio.openCitationPdf', {
+      docPath: editor.document.fileName,
+      occurrenceId: match.record.id,
+    });
   });
 
   // Revisão de escrita científica (Fase 7) + conferência de afirmação sob demanda
@@ -1055,15 +1523,24 @@ function activate(ctx) {
     }, 1200));
   }
 
-  sub(v.workspace.onDidChangeTextDocument(e => scheduleLint(e.document)));
+  sub(v.workspace.onDidChangeTextDocument(e => {
+    scheduleLint(e.document);
+    scheduleCitationDiagnostics(e.document);
+  }));
   sub(v.workspace.onDidSaveTextDocument(doc => {
     if (isReviewableDoc(doc) && !isFreeWritingPath(doc.fileName) && getConfig().lintOnSave) {
       applyLint(doc, { crossSection: true });
+    }
+    if (isReviewableDoc(doc)) {
+      refreshCitationDiagnostics(doc, { force: true });
     }
   }));
   sub(v.workspace.onDidOpenTextDocument(doc => {
     if (isReviewableDoc(doc) && !isFreeWritingPath(doc.fileName) && getConfig().lintOnSave) {
       applyLint(doc, { crossSection: true });
+    }
+    if (isReviewableDoc(doc)) {
+      refreshCitationDiagnostics(doc, { force: true });
     }
   }));
   sub(v.workspace.onDidCloseTextDocument(doc => {
@@ -1072,7 +1549,12 @@ function activate(ctx) {
       clearTimeout(lintTimers.get(key));
       lintTimers.delete(key);
     }
+    if (citationDiagTimers.has(key)) {
+      clearTimeout(citationDiagTimers.get(key));
+      citationDiagTimers.delete(key);
+    }
     diag.delete(doc.uri);
+    citationDiag.delete(doc.uri);
   }));
   sub({
     dispose: () => {
@@ -1195,9 +1677,22 @@ function activate(ctx) {
 
   // QuickFixes no painel Problemas e na lâmpada do editor
   sub(v.languages.registerCodeActionsProvider(selector, {
-    provideCodeActions(_doc, _range, context) {
+    provideCodeActions(doc, range, context) {
       const relevant = context.diagnostics.filter(d => d.source === 'Repertório');
       if (!relevant.length) return [];
+      const actions = [];
+      if (relevant.some(d => d.code === 'vinculo-citacao-incerto')) {
+        const rebindAction = new v.CodeAction(
+          'Repertório: Reconfirmar ou revincular trecho desta citação',
+          v.CodeActionKind.QuickFix,
+        );
+        rebindAction.command = {
+          command: 'repertorio.rebindCitation',
+          title: 'Reconfirmar ou revincular trecho',
+          arguments: [{ docPath: doc.fileName, offset: doc.offsetAt(range.start) }],
+        };
+        actions.push(rebindAction);
+      }
       const verifyAction = new v.CodeAction(
         'Repertório: Conferir esta frase na biblioteca',
         v.CodeActionKind.QuickFix,
@@ -1208,7 +1703,8 @@ function activate(ctx) {
         v.CodeActionKind.QuickFix,
       );
       searchAction.command = { command: 'repertorio.search', title: 'Buscar evidência' };
-      return [verifyAction, searchAction];
+      actions.push(verifyAction, searchAction);
+      return actions;
     },
   }));
 
@@ -1220,6 +1716,7 @@ function activate(ctx) {
         e.affectsConfiguration('repertorio.pythonPath') ||
         e.affectsConfiguration('repertorio.apiUrl'))) {
       worksCache = { at: 0, byKey: new Map(), list: [] };
+      invalidateCitationsCache();
       engine.stop().then(() => updateStatusBar({ silent: true }));
     }
     if (e.affectsConfiguration('repertorio.syncEnabled') || e.affectsConfiguration('repertorio.syncFolder')) {
@@ -1235,9 +1732,11 @@ function activate(ctx) {
   updateStatusBar({ silent: true });
   startSyncWatcher();
   startLibraryWatcher();
-  if (ui.activeTextEditor && isReviewableDoc(ui.activeTextEditor.document) &&
-      !isFreeWritingPath(ui.activeTextEditor.document.fileName) && getConfig().lintOnSave) {
-    applyLint(ui.activeTextEditor.document, { crossSection: true });
+  if (ui.activeTextEditor && isReviewableDoc(ui.activeTextEditor.document)) {
+    if (!isFreeWritingPath(ui.activeTextEditor.document.fileName) && getConfig().lintOnSave) {
+      applyLint(ui.activeTextEditor.document, { crossSection: true });
+    }
+    refreshCitationDiagnostics(ui.activeTextEditor.document, { force: true });
   }
 }
 

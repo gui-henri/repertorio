@@ -27,9 +27,9 @@ types = (
     '</Types>'
 )
 out = root / f"{meta['name']}.vsix"
-ext_files = ('package.json', 'extension.js', 'core.js', 'apiClient.js', 'sync.js', 'localServer.js', 'linter.js')
+ext_files = ('package.json', 'extension.js', 'core.js', 'apiClient.js', 'sync.js', 'localServer.js', 'linter.js', 'citations.js')
 backend_files = (
-    '001.sql', '002.sql', 'config.py', 'library.py', 'catalog.py', 'pages.py', 'pdf_extract_child.py',
+    '001.sql', '002.sql', '003.sql', 'config.py', 'library.py', 'catalog.py', 'pages.py', 'pdf_extract_child.py',
     'semantic.py', 'hybrid.py', 'reranker.py', 'structured.py', 'worker.py',
     'service.py', 'auth.py', 'api.py', 'server.py', 'view.py', 'web.html',
 )

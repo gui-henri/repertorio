@@ -181,6 +181,16 @@
         "command": "repertorio.verifyClaim",
         "title": "Conferir afirmação selecionada na biblioteca",
         "category": "Repertório"
+      },
+      {
+        "command": "repertorio.openCitationAtCursor",
+        "title": "Abrir PDF ou nota vinculada à citação no cursor",
+        "category": "Repertório"
+      },
+      {
+        "command": "repertorio.rebindCitation",
+        "title": "Reconfirmar ou revincular trecho da citação",
+        "category": "Repertório"
       }
     ]
   }

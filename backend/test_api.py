@@ -141,7 +141,7 @@ class ApiTests(unittest.TestCase):
         h = self.client.get('/health')
         self.assertEqual(h.status_code, 200)
         self.assertEqual(h.json()['status'], 'ok')
-        self.assertEqual(h.json()['schema_version'], 2)
+        self.assertEqual(h.json()['schema_version'], 3)
 
         r1 = self.register('notebook', 'mestrado')
         self.assertEqual(r1.status_code, 201)
@@ -1189,6 +1189,182 @@ class JointRankingTests(unittest.TestCase):
             'limit': 3,
         }).json()['results']
         self.assertEqual(wrong_pair, [])
+
+
+class CitationOccurrenceApiTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.data_dir = self.root / 'data'
+        self.app = create_app(data_dir=self.data_dir, auto_worker=False)
+        self.client = TestClient(self.app)
+        self.addCleanup(self.client.close)
+
+    def _upload(self, folder_id, rel_path, content, base_version=0, citation_keys=None):
+        data = {
+            'folder_id': folder_id,
+            'relative_path': rel_path,
+            'sha256': checksum(content),
+            'base_version': str(base_version),
+        }
+        if citation_keys:
+            data['citation_keys'] = list(citation_keys)
+        resp = self.client.post(
+            '/v1/imports',
+            data=data,
+            files={'file': (Path(rel_path).name, content, 'application/octet-stream')},
+        )
+        self.assertIn(resp.status_code, (200, 201), resp.text)
+        return resp.json()
+
+    def test_crud_normalization_and_live_source_state(self):
+        fld = self.client.post('/v1/folders', json={'device_name': 'pc', 'label': 'citacoes'}).json()['folder_id']
+        bib = b'@article{silva2025, title={Estudo Veicular}, year=2025, doi={10.1/silva2025}}'
+        self._upload(fld, 'referencias/refs.bib', bib)
+        pdf_v1 = b'%PDF-1.4 silva v1'
+        doc = self._upload(fld, 'artigos/silva.pdf', pdf_v1, citation_keys=['silva2025'])
+        item_id = doc['item_id']
+
+        r1 = self.client.post('/v1/citations', json={
+            'doc_path': 'E:\\Tese\\Capitulo1.typ',
+            'citation_key': 'silva2025',
+            'source_item_id': item_id,
+            'source_revision': 1,
+            'page': 2,
+            'excerpt': 'Primeiro trecho extraido por OCR.',
+            'context': {'section': '2.1 Arquitetura', 'before': 'Antes 1', 'after': 'Depois 1'},
+            'ocr': True,
+            'extraction_mode': 'OCR',
+            'anchor_prefix': 'A latencia reduz em',
+            'anchor_suffix': 'nos testes.',
+            'anchor_sentence': 'A latencia reduz em nos testes.',
+            'anchor_offset': 20,
+            'anchor_occurrence': 0,
+        })
+        self.assertEqual(r1.status_code, 201, r1.text)
+        occ1 = r1.json()
+        self.assertTrue(occ1['ocr'])
+        self.assertEqual(occ1['page'], 2)
+        self.assertEqual(occ1['source_revision'], 1)
+        self.assertEqual(occ1['source_current_revision'], 1)
+        self.assertFalse(occ1['source_archived'])
+
+        r2 = self.client.post('/v1/citations', json={
+            'doc_path': 'e:/tese/capitulo1.typ',
+            'citation_key': 'silva2025',
+            'source_item_id': item_id,
+            'source_revision': 1,
+            'page': 7,
+            'excerpt': 'Segundo trecho com camada nativa de texto.',
+            'context': {'section': '4.2 Resultados', 'before': 'Antes 2', 'after': 'Depois 2'},
+            'ocr': False,
+            'extraction_mode': 'texto',
+            'anchor_prefix': 'A vazao aumenta conforme',
+            'anchor_suffix': 'no cenario urbano.',
+            'anchor_sentence': 'A vazao aumenta conforme no cenario urbano.',
+            'anchor_offset': 180,
+            'anchor_occurrence': 1,
+        })
+        self.assertEqual(r2.status_code, 201, r2.text)
+        occ2 = r2.json()
+
+        listed = self.client.get('/v1/citations', params={'doc_path': 'E:/Tese/Capitulo1.typ'})
+        self.assertEqual(listed.status_code, 200)
+        data = listed.json()
+        self.assertEqual(data['total'], 2)
+        self.assertEqual([c['page'] for c in data['citations']], [2, 7])
+        self.assertEqual([c['ocr'] for c in data['citations']], [True, False])
+
+        # Filtrar por source_item_id e citation_key
+        by_item = self.client.get('/v1/citations', params={'source_item_id': item_id, 'citation_key': 'silva2025'}).json()
+        self.assertEqual(by_item['total'], 2)
+
+        # Mover PDF reflete source_relative_path ao vivo
+        moved = self.client.post(f'/v1/items/{item_id}/move', json={'relative_path': 'artigos/sub/silva-novo.pdf'})
+        self.assertEqual(moved.status_code, 200, moved.text)
+
+        # Nova revisão do PDF reflete source_current_revision = 2 enquanto ocorrência permanece em v1
+        self._upload(fld, 'artigos/sub/silva-novo.pdf', b'%PDF-1.4 silva v2', base_version=1)
+        listed_after_v2 = self.client.get('/v1/citations', params={'doc_path': 'e:/tese/capitulo1.typ'}).json()['citations']
+        self.assertEqual(listed_after_v2[0]['source_relative_path'], 'artigos/sub/silva-novo.pdf')
+        self.assertEqual(listed_after_v2[0]['source_revision'], 1)
+        self.assertEqual(listed_after_v2[0]['source_current_revision'], 2)
+
+        # Arquivar PDF reflete source_archived = True
+        self.assertEqual(self.client.post(f'/v1/items/{item_id}/archive').status_code, 200)
+        listed_arch = self.client.get('/v1/citations', params={'doc_path': 'e:/tese/capitulo1.typ'}).json()['citations']
+        self.assertTrue(listed_arch[0]['source_archived'])
+
+        # Atualizar âncora e revincular revisão via PATCH
+        patched = self.client.patch(f"/v1/citations/{occ1['id']}", json={
+            'source_revision': 2,
+            'page': 3,
+            'anchor_sentence': 'Frase reconfirmada apos revisao.',
+            'anchor_offset': 35,
+        })
+        self.assertEqual(patched.status_code, 200, patched.text)
+        p_body = patched.json()
+        self.assertEqual(p_body['source_revision'], 2)
+        self.assertEqual(p_body['page'], 3)
+        self.assertEqual(p_body['anchor']['sentence'], 'Frase reconfirmada apos revisao.')
+        self.assertEqual(p_body['anchor']['offset'], 35)
+        self.assertEqual(p_body['excerpt'], 'Primeiro trecho extraido por OCR.')
+
+        # DELETE e 404
+        deleted = self.client.delete(f"/v1/citations/{occ2['id']}")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertTrue(deleted.json()['deleted'])
+        self.assertEqual(self.client.delete(f"/v1/citations/{occ2['id']}").status_code, 404)
+        self.assertEqual(self.client.patch(f"/v1/citations/{occ2['id']}", json={'page': 4}).status_code, 404)
+
+    def test_validation_errors_and_auth_enforcement(self):
+        # Validações 400 / 404
+        bad_empty = self.client.post('/v1/citations', json={
+            'doc_path': '/tmp/doc.md',
+            'citation_key': 'k',
+            'excerpt': '   ',
+        })
+        self.assertEqual(bad_empty.status_code, 400)
+
+        missing_item = self.client.post('/v1/citations', json={
+            'doc_path': '/tmp/doc.md',
+            'citation_key': 'k',
+            'source_item_id': 'inexistente',
+            'excerpt': 'Trecho valido.',
+        })
+        self.assertEqual(missing_item.status_code, 404)
+
+        bad_rel_path = self.client.post('/v1/citations', json={
+            'doc_path': '/tmp/doc.md',
+            'citation_key': 'k',
+            'source_relative_path': '../../etc/passwd',
+            'excerpt': 'Trecho valido.',
+        })
+        self.assertEqual(bad_rel_path.status_code, 400)
+
+        fld = self.client.post('/v1/folders', json={'device_name': 'pc', 'label': 'val'}).json()['folder_id']
+        pdf = self._upload(fld, 'artigos/val.pdf', b'%PDF-1.4 val')
+        mismatch_kind = self.client.post('/v1/citations', json={
+            'doc_path': '/tmp/doc.md',
+            'citation_key': 'k',
+            'source_item_id': pdf['item_id'],
+            'source_kind': 'note',
+            'excerpt': 'Trecho valido.',
+        })
+        self.assertEqual(mismatch_kind.status_code, 400)
+
+        # Auth obrigatório bloqueia /v1/citations sem token
+        auth_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(auth_tmp.cleanup)
+        auth_app = create_app(data_dir=Path(auth_tmp.name) / 'data', auto_worker=False, require_auth=True)
+        with TestClient(auth_app) as auth_client:
+            self.assertEqual(auth_client.get('/v1/citations').status_code, 401)
+            self.assertEqual(auth_client.post('/v1/citations', json={
+                'doc_path': '/tmp/doc.md',
+                'citation_key': 'k',
+                'excerpt': 'Trecho.',
+            }).status_code, 401)
 
 
 if __name__ == '__main__':

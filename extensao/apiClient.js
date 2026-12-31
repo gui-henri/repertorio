@@ -201,6 +201,61 @@ class RepertorioClient {
     if (doi) payload.doi = doi;
     return this._request('/v1/search', { method: 'POST', json: payload });
   }
+
+  createCitationOccurrence({
+    docPath,
+    citationKey,
+    hit = null,
+    anchor = {},
+    sourceItemId = undefined,
+    sourceRevision = undefined,
+    sourceKind = undefined,
+    sourceTitle = undefined,
+    sourceRelativePath = undefined,
+    page = undefined,
+    excerpt = undefined,
+    context = undefined,
+    ocr = undefined,
+    extractionMode = undefined,
+  }) {
+    const payload = {
+      doc_path: docPath,
+      citation_key: citationKey || (hit && hit.citation_key) || '',
+      source_item_id: sourceItemId !== undefined ? sourceItemId : (hit ? hit.item_id || null : null),
+      source_revision: sourceRevision !== undefined ? sourceRevision : (hit && hit.revision != null ? hit.revision : null),
+      source_kind: sourceKind !== undefined ? sourceKind : (hit && hit.kind ? hit.kind : 'document'),
+      source_title: sourceTitle !== undefined ? sourceTitle : (hit && hit.title ? hit.title : ''),
+      source_relative_path: sourceRelativePath !== undefined ? sourceRelativePath : (hit && hit.relative_path ? hit.relative_path : ''),
+      page: page !== undefined ? page : (hit && hit.page != null ? hit.page : null),
+      excerpt: excerpt !== undefined ? excerpt : (hit && hit.text ? hit.text : ''),
+      context: context !== undefined ? context : (hit && hit.context ? hit.context : null),
+      ocr: ocr !== undefined ? Boolean(ocr) : Boolean(hit && hit.ocr),
+      extraction_mode: extractionMode !== undefined ? extractionMode : (hit && hit.extraction_mode ? hit.extraction_mode : null),
+      anchor_prefix: anchor.prefix || '',
+      anchor_suffix: anchor.suffix || '',
+      anchor_sentence: anchor.sentence || '',
+      anchor_offset: typeof anchor.offset === 'number' ? anchor.offset : 0,
+      anchor_occurrence: typeof anchor.occurrence === 'number' ? anchor.occurrence : 0,
+    };
+    return this._request('/v1/citations', { method: 'POST', json: payload });
+  }
+
+  listCitationOccurrences({ docPath = undefined, citationKey = undefined, sourceItemId = undefined } = {}) {
+    const qs = new URLSearchParams();
+    if (docPath) qs.set('doc_path', docPath);
+    if (citationKey) qs.set('citation_key', citationKey);
+    if (sourceItemId) qs.set('source_item_id', sourceItemId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this._request(`/v1/citations${suffix}`);
+  }
+
+  updateCitationOccurrence(occurrenceId, patch = {}) {
+    return this._request(`/v1/citations/${encodeURIComponent(occurrenceId)}`, { method: 'PATCH', json: patch });
+  }
+
+  deleteCitationOccurrence(occurrenceId) {
+    return this._request(`/v1/citations/${encodeURIComponent(occurrenceId)}`, { method: 'DELETE' });
+  }
 }
 
 module.exports = { ApiError, RepertorioClient, buildMultipart };

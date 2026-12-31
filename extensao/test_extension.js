@@ -20,6 +20,14 @@ const {
   rules,
   slugifyTitle,
 } = require('./core');
+const {
+  buildCitationAnchor,
+  buildPdfPageOpenTarget,
+  extractCitationOccurrences,
+  findCitationAtOffset,
+  formatCitationHoverParts,
+  resolveDocumentCitations,
+} = require('./citations');
 const { extractCitations, extractSentenceAt, lintDocument, maskNonProse } = require('./linter');
 const { LocalEngine, resolvePaths } = require('./localServer');
 const { syncFolder, validateWatchDir } = require('./sync');
@@ -539,6 +547,131 @@ describe('apiClient.js + sync.js integration tests against live uvicorn', () => 
     assert.equal(resp.year, 2023);
     assert.deepEqual(resp.results.map(r => r.item_id), [noteMatch.item_id]);
   });
+
+  it('persists, distinguishes, detects uncertainty and opens PDF URL for two citations of the same work', async () => {
+    const tokenOut = execFileSync(
+      PYTHON,
+      ['-B', '-X', 'utf8', path.join(REPO_ROOT, 'backend', 'tokens.py'), '--data', dataDir, 'criar', 'vscode-citations'],
+      { encoding: 'utf8' },
+    );
+    const issued = JSON.parse(tokenOut.slice(tokenOut.indexOf('{'), tokenOut.lastIndexOf('}') + 1));
+    const client = new RepertorioClient({ baseUrl, getToken: async () => issued.token });
+    const folder = await client.registerFolder('vscode-citations', 'artigos-citacao');
+
+    await client.importFile({
+      folderId: folder.folder_id,
+      relativePath: 'referencias/cit.bib',
+      bytes: Buffer.from('@article{mendes2025,title={Escalonamento Veicular},author={Ana Mendes},year=2025,doi={10.1/mendes2025}}', 'utf8'),
+      baseVersion: 0,
+    });
+    const pdfBytes = Buffer.from('%PDF-1.4 mendes v1 content');
+    const docItem = await client.importFile({
+      folderId: folder.folder_id,
+      relativePath: 'artigos/mendes2025.pdf',
+      bytes: pdfBytes,
+      baseVersion: 0,
+      citationKeys: ['mendes2025'],
+    });
+
+    const docPath = path.join(tmpDir, 'dissertacao.typ');
+    const originalText = [
+      'O escalonamento preditivo reduz filas na borda veicular @mendes2025.',
+      '',
+      'Nos experimentos urbanos, o consumo de banda caiu em 18% @mendes2025.',
+    ].join('\n');
+
+    const occs = extractCitationOccurrences(originalText, docPath);
+    assert.equal(occs.length, 2);
+
+    const anchor1 = buildCitationAnchor(originalText, docPath, occs[0].offset, 'mendes2025');
+    const anchor2 = buildCitationAnchor(originalText, docPath, occs[1].offset, 'mendes2025');
+
+    const rec1 = await client.createCitationOccurrence({
+      docPath,
+      citationKey: 'mendes2025',
+      anchor: anchor1,
+      hit: {
+        item_id: docItem.item_id,
+        revision: 1,
+        kind: 'document',
+        title: 'Escalonamento Veicular',
+        relative_path: 'artigos/mendes2025.pdf',
+        page: 2,
+        ocr: true,
+        extraction_mode: 'OCR',
+        text: 'Predictive scheduling reduces queues at vehicular edge nodes.',
+        context: { section: '2. Architecture', before: 'Edge nodes coordinate locally.', after: 'Queue delay drops.' },
+      },
+    });
+    const rec2 = await client.createCitationOccurrence({
+      docPath,
+      citationKey: 'mendes2025',
+      anchor: anchor2,
+      hit: {
+        item_id: docItem.item_id,
+        revision: 1,
+        kind: 'document',
+        title: 'Escalonamento Veicular',
+        relative_path: 'artigos/mendes2025.pdf',
+        page: 7,
+        ocr: false,
+        extraction_mode: 'texto',
+        text: 'Urban evaluations measured an 18% bandwidth reduction.',
+        context: { section: '5. Results', before: 'Baseline uses flooding.', after: 'Latency remained stable.' },
+      },
+    });
+    assert.equal(rec1.page, 2);
+    assert.equal(rec1.ocr, true);
+    assert.equal(rec2.page, 7);
+    assert.equal(rec2.ocr, false);
+
+    // Simula reabrir arquivo após inserir parágrafo novo e inverter ordem das frases
+    const editedText = [
+      'Novo parágrafo introdutório adicionado antes das citações.',
+      '',
+      'Nos experimentos urbanos, o consumo de banda caiu em 18% @mendes2025.',
+      '',
+      'O escalonamento preditivo reduz filas na borda veicular @mendes2025.',
+    ].join('\n');
+    const fetched = await client.listCitationOccurrences({ docPath });
+    assert.equal(fetched.total, 2);
+    const resolved = resolveDocumentCitations(editedText, docPath, fetched.citations);
+    assert.equal(resolved.occurrences.length, 2);
+    assert.equal(resolved.occurrences[0].record.page, 7);
+    assert.equal(resolved.occurrences[0].record.ocr, false);
+    assert.equal(resolved.occurrences[0].uncertain, false);
+    assert.equal(resolved.occurrences[1].record.page, 2);
+    assert.equal(resolved.occurrences[1].record.ocr, true);
+    assert.equal(resolved.occurrences[1].uncertain, false);
+
+    // Verifica que URL gerada para abrir PDF na página responde HTTP 200 com os bytes exatos
+    const target = buildPdfPageOpenTarget({
+      mode: 'local',
+      baseUrl,
+      itemId: rec1.source_item_id,
+      revision: rec1.source_revision,
+      page: rec1.page,
+    });
+    assert.match(target.url, /\/v1\/items\/.+\/versions\/1\/content#page=2$/);
+    const pdfRes = await fetch(target.url, { headers: { Authorization: `Bearer ${issued.token}` } });
+    assert.equal(pdfRes.status, 200);
+    const downloaded = Buffer.from(await pdfRes.arrayBuffer());
+    assert.deepEqual(downloaded, pdfBytes);
+
+    // Atualiza PDF para v2 -> ambas ocorrências devem sinalizar revisão desatualizada
+    await client.importFile({
+      folderId: folder.folder_id,
+      relativePath: 'artigos/mendes2025.pdf',
+      bytes: Buffer.from('%PDF-1.4 mendes v2 content'),
+      baseVersion: 1,
+    });
+    const afterV2 = await client.listCitationOccurrences({ docPath });
+    const resolvedV2 = resolveDocumentCitations(editedText, docPath, afterV2.citations);
+    assert.equal(resolvedV2.occurrences[0].uncertain, true);
+    assert.equal(resolvedV2.occurrences[0].reason, 'source_revision_changed');
+    assert.equal(resolvedV2.occurrences[1].uncertain, true);
+    assert.equal(resolvedV2.occurrences[1].reason, 'source_revision_changed');
+  });
 });
 
 describe('LocalEngine automatic lifecycle tests', () => {
@@ -718,5 +851,190 @@ describe('linter.js scientific writing review tests', () => {
     assert.equal(pHits.filter(h => h.start >= refIdx).length, 0);
     // "superior" está dentro de comentário "// margens: superior/esquerda 3 cm"
     assert.equal(pHits.filter(h => h.snippet.toLowerCase() === 'superior').length, 0);
+  });
+});
+
+describe('citations.js occurrence linking and hover tests', () => {
+  it('extracts standard citations in Markdown, Typst (including tables) and LaTeX while ignoring non-prose', () => {
+    const md = [
+      '<!-- [@ignorar] -->',
+      'Veja `[@codigo]` e https://exemplo.com/@url e contato@dominio.com.',
+      'Primeiro [@silva2025; @costa2024, p. 4] e depois @lima2023.',
+    ].join('\n');
+    const mdOccs = extractCitationOccurrences(md, 'texto.md');
+    assert.deepEqual(mdOccs.map(o => o.key), ['silva2025', 'costa2024', 'lima2023']);
+    assert.equal(mdOccs[0].occurrenceIndex, 0);
+
+    const typ = [
+      '// @comentado',
+      '#table([Resultado], [Evidência @mendes2025])',
+      'Outro parágrafo com @mendes2025.',
+    ].join('\n');
+    const typOccs = extractCitationOccurrences(typ, 'doc.typ');
+    assert.deepEqual(typOccs.map(o => o.key), ['mendes2025', 'mendes2025']);
+    assert.deepEqual(typOccs.map(o => o.occurrenceIndex), [0, 1]);
+    // Em Typst, [...] é bloco de conteúdo: o texto da célula deve permanecer na âncora
+    assert.match(typOccs[0].sentence, /Evidência/);
+
+    // Emoji (não-BMP) não deve deslocar offsets UTF-16 no mascaramento
+    const emojiMd = '🚀 <!-- [@oculto] --> Texto real [@visivel2025].';
+    const emojiOccs = extractCitationOccurrences(emojiMd, 'emoji.md');
+    assert.deepEqual(emojiOccs.map(o => o.key), ['visivel2025']);
+
+    // Plus-addressing em email não deve ser extraído como citação
+    const plusMd = 'Envie para usuario+tag@dominio.com e cite @real2025.';
+    assert.deepEqual(extractCitationOccurrences(plusMd, 'mail.md').map(o => o.key), ['real2025']);
+
+    // Crases de aspas em LaTeX não devem esconder \cite{...}
+    const tex = [
+      '% \\cite{comentado}',
+      "Como visto em ``aspas'' \\cite[p. 4]{a2025, b2024} e ``outra'' \\citep{c2023}.",
+    ].join('\n');
+    const texOccs = extractCitationOccurrences(tex, 'artigo.tex');
+    assert.deepEqual(texOccs.map(o => o.key), ['a2025', 'b2024', 'c2023']);
+
+    const atPos = findCitationAtOffset(tex, 'artigo.tex', tex.indexOf('b2024') + 2);
+    assert.equal(atPos.key, 'b2024');
+  });
+
+  it('distinguishes edited/swapped occurrences, leaves new unrelated citations unlinked, and flags uncertainty cases', () => {
+    const initial = [
+      'A política de cancelamento antecipado economiza energia nos veículos @silva2025.',
+      '',
+      'Nos cenários de alta densidade, a latência p95 caiu drasticamente @silva2025.',
+    ].join('\n');
+    const initOccs = extractCitationOccurrences(initial, 'tese.md');
+    const mkRec = (id, occIdx, page, ocr, excerpt) => ({
+      id,
+      citation_key: 'silva2025',
+      source_revision: 1,
+      source_current_revision: 1,
+      source_archived: false,
+      source_kind: 'document',
+      source_title: 'Midd4VC',
+      page,
+      ocr,
+      extraction_mode: ocr ? 'OCR' : 'texto',
+      excerpt,
+      context: { section: `Seção ${page}` },
+      anchor: {
+        prefix: initOccs[occIdx].prefix,
+        suffix: initOccs[occIdx].suffix,
+        sentence: initOccs[occIdx].sentence,
+        offset: initOccs[occIdx].offset,
+        occurrence: occIdx,
+      },
+    });
+    const records = [
+      mkRec('r1', 0, 3, true, 'Trecho energia.'),
+      mkRec('r2', 1, 9, false, 'Trecho p95.'),
+    ];
+
+    // Troca ordem, faz leve edição e adiciona uma terceira citação não relacionada
+    const edited = [
+      'Nos cenários de alta densidade, a latência p95 caiu bastante @silva2025.',
+      '',
+      'Uma frase totalmente nova sobre outro assunto aparece aqui @silva2025.',
+      '',
+      'A política de cancelamento antecipado economiza energia nos veículos @silva2025.',
+    ].join('\n');
+    const res = resolveDocumentCitations(edited, 'tese.md', records);
+    assert.equal(res.occurrences[0].record.id, 'r2');
+    assert.equal(res.occurrences[0].uncertain, false);
+    assert.equal(res.occurrences[1].status, 'unlinked');
+    assert.equal(res.occurrences[1].record, null);
+    assert.equal(res.occurrences[2].record.id, 'r1');
+    assert.equal(res.occurrences[2].uncertain, false);
+
+    // Reescrita pesada -> context_changed
+    const rewritten = 'Texto inteiramente reescrito com palavras bem distintas @silva2025.';
+    const rwRes = resolveDocumentCitations(rewritten, 'tese.md', [records[0]]);
+    assert.equal(rwRes.occurrences[0].uncertain, true);
+    assert.equal(rwRes.occurrences[0].reason, 'context_changed');
+
+    // Contexto duplicado -> duplicate_context em ambas
+    const dupText = [
+      'A política de cancelamento antecipado economiza energia nos veículos @silva2025.',
+      '',
+      'A política de cancelamento antecipado economiza energia nos veículos @silva2025.',
+    ].join('\n');
+    const dupRes = resolveDocumentCitations(dupText, 'tese.md', [records[0]]);
+    assert.equal(dupRes.occurrences[0].uncertain, true);
+    assert.equal(dupRes.occurrences[0].reason, 'duplicate_context');
+    assert.equal(dupRes.occurrences[1].uncertain, true);
+    assert.equal(dupRes.occurrences[1].reason, 'duplicate_context');
+
+    // Ambíguo (dois registros idênticos para a mesma ocorrência)
+    const ambRes = resolveDocumentCitations(initial.split('\n')[0], 'tese.md', [records[0], { ...records[1], anchor: records[0].anchor }]);
+    assert.equal(ambRes.occurrences[0].uncertain, true);
+    assert.equal(ambRes.occurrences[0].reason, 'ambiguous');
+
+    // Fonte arquivada e revisão alterada
+    const archRes = resolveDocumentCitations(initial.split('\n')[0], 'tese.md', [{ ...records[0], source_archived: true }]);
+    assert.equal(archRes.occurrences[0].uncertain, true);
+    assert.equal(archRes.occurrences[0].reason, 'source_archived');
+    const revRes = resolveDocumentCitations(initial.split('\n')[0], 'tese.md', [{ ...records[0], source_current_revision: 2 }]);
+    assert.equal(revRes.occurrences[0].uncertain, true);
+    assert.equal(revRes.occurrences[0].reason, 'source_revision_changed');
+  });
+
+  it('formats hover parts separating untrusted content from trusted command links and builds PDF targets', () => {
+    const parts = formatCitationHoverParts({
+      work: { citation_key: 'silva2025', title: 'Obra X', year: 2025, entry_type: 'article', metadata: { author: 'Ana Silva' } },
+      match: {
+        status: 'uncertain',
+        uncertain: true,
+        warning: 'O texto mudou.',
+        record: {
+          source_kind: 'document',
+          source_revision: 1,
+          page: 5,
+          ocr: true,
+          extraction_mode: 'OCR',
+          excerpt: 'Trecho com [link malicioso](command:foo.bar).',
+          context: { section: '3. Resultados', before: 'Antes.', after: 'Depois.' },
+        },
+      },
+      commandUris: {
+        openPdf: 'command:repertorio.openCitationPdf?%5B%5D',
+        preview: 'command:repertorio.previewCitationOccurrence?%5B%5D',
+        rebind: 'command:repertorio.rebindCitation?%5B%5D',
+      },
+    });
+    assert.match(parts.contentMarkdown, /Vínculo incerto/);
+    assert.match(parts.contentMarkdown, /v1 · p\. 5/);
+    assert.match(parts.contentMarkdown, /OCR/);
+    assert.match(parts.contentMarkdown, /3\. Resultados/);
+    assert.match(parts.contentMarkdown, /Antes\./);
+    assert.match(parts.contentMarkdown, /Depois\./);
+    assert.doesNotMatch(parts.contentMarkdown, /repertorio\.openCitationPdf/);
+    assert.match(parts.actionsMarkdown, /Abrir PDF na p\. 5/);
+    assert.match(parts.actionsMarkdown, /Ver trecho completo/);
+    assert.match(parts.actionsMarkdown, /Reconfirmar \/ revincular trecho/);
+
+    const fileTarget = buildPdfPageOpenTarget({
+      mode: 'remote',
+      localFilePath: path.join(os.tmpdir(), 'artigo.pdf'),
+      page: 4,
+    });
+    assert.equal(fileTarget.kind, 'file');
+    assert.match(fileTarget.url, /^file:\/\/.+artigo\.pdf#page=4$/);
+  });
+
+  it('keeps packaging, manifest commands and untrusted hover markdown contracts intact', () => {
+    const extSrc = fs.readFileSync(path.join(__dirname, 'extension.js'), 'utf8');
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+    const packSrc = fs.readFileSync(path.join(REPO_ROOT, 'empacotar.py'), 'utf8');
+
+    assert.match(extSrc, /contentMd\.isTrusted\s*=\s*false/);
+    assert.match(extSrc, /enabledCommands:\s*HOVER_ENABLED_COMMANDS/);
+    assert.match(extSrc, /replace\(\/\\\(\/g,\s*'%28'\)/);
+    assert.match(extSrc, /const minimalRef = \{ docPath: doc\.fileName, occurrenceId: match\.record\.id \}/);
+    assert.match(extSrc, /isInsideOrEqual\(resolvedRoot, candidate\)/);
+    assert.match(extSrc, /vinculo-citacao-incerto/);
+    assert.ok(pkg.contributes.commands.some(c => c.command === 'repertorio.openCitationAtCursor'));
+    assert.ok(pkg.contributes.commands.some(c => c.command === 'repertorio.rebindCitation'));
+    assert.match(packSrc, /'citations\.js'/);
+    assert.match(packSrc, /'003\.sql'/);
   });
 });
