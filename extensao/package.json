@@ -183,6 +183,11 @@
         "category": "Repertório"
       },
       {
+        "command": "repertorio.expandClaimVerification",
+        "title": "Ampliar última conferência de afirmação para outras obras",
+        "category": "Repertório"
+      },
+      {
         "command": "repertorio.openCitationAtCursor",
         "title": "Abrir PDF ou nota vinculada à citação no cursor",
         "category": "Repertório"
