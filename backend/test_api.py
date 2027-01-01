@@ -771,6 +771,133 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.get('/v1/items').json()['total'], 1)
         self.assertEqual(self.client.get('/v1/items', params={'archived_only': True}).json()['total'], 5)
 
+    def test_claim_scope_isolation_multiple_works_unknown_key_and_unavailable_index(self):
+        fld = self.register(label='escopo-conferencia').json()['folder_id']
+        bib = '\n'.join([
+            '@article{obraA, title={Obra A}, year=2025, doi={10.1000/obraA}}',
+            '@article{obraB, title={Obra B}, year=2025, doi={10.1000/obraB}}',
+            '@article{obraC, title={Obra C}, year=2025, doi={10.1000/obraC}}',
+            '@article{sempdf, title={Somente BibTeX}, year=2025, doi={10.1000/sempdf}}',
+        ]).encode('utf-8')
+        self.assertEqual(self.upload(fld, 'referencias/escopo.bib', bib).status_code, 201)
+
+        docs = [
+            ('obraA', 'artigos/obraA.pdf', b'%PDF-1.4 obra A distinct bytes',
+             'Early cancellation reduces wasted edge compute in vehicular clouds.', 0),
+            ('obraC', 'artigos/obraC.pdf', b'%PDF-1.4 obra C distinct bytes',
+             'Adaptive offloading lowers latency and wasted edge compute.', 0),
+        ]
+
+        lib = Library(self.data_dir)
+        sdb = sqlite3.connect(self.data_dir / 'structured.db')
+        try:
+            with lib.db:
+                lib.db.execute('INSERT OR IGNORE INTO embedding_model VALUES(?,?,?,?)',
+                               (MODEL_ID, 'fixture', '1', DIM))
+            with sdb:
+                sdb.execute('''CREATE TABLE IF NOT EXISTS passages(
+                    digest TEXT, fmt TEXT, pos INTEGER, page INTEGER, mode TEXT, heading TEXT,
+                    body TEXT, before_text TEXT, after_text TEXT, vector BLOB,
+                    PRIMARY KEY(digest,fmt,pos))''')
+            for key, rel_path, pdf_bytes, body, vec_idx in docs:
+                resp = self.upload(fld, rel_path, pdf_bytes, citation_keys=[key])
+                self.assertEqual(resp.status_code, 201, resp.text)
+                item_id = resp.json()['item_id']
+                digest = resp.json()['sha256']
+                rev_id = lib.db.execute(
+                    'SELECT id FROM current_revision WHERE item_id=?', (item_id,)
+                ).fetchone()[0]
+                vec_bytes = np.eye(1, DIM, k=vec_idx, dtype='<f4').tobytes()
+                with lib.db:
+                    cid = lib.db.execute(
+                        '''INSERT INTO chunk(revision_id,position,content,section,page_start,page_end)
+                        VALUES(?,?,?,?,?,?)''',
+                        (rev_id, 0, body, 'texto', 1, 1),
+                    ).lastrowid
+                    lib.db.execute('INSERT INTO embedding VALUES(?,?,?,?)',
+                                   (cid, MODEL_ID, DIM, vec_bytes))
+                    lib.db.execute(
+                        "UPDATE extraction SET text_content='body text', status='ready' WHERE revision_id=?",
+                        (rev_id,),
+                    )
+                with sdb:
+                    sdb.execute(
+                        'INSERT INTO passages VALUES(?,?,?,?,?,?,?,?,?,?)',
+                        (digest, FORMAT, 0, 1, 'texto', '1. Results', body, '', '', vec_bytes),
+                    )
+        finally:
+            sdb.close()
+            lib.db.close()
+
+        query = 'early cancellation wasted edge compute'
+        for mode in ('refined', 'paragraphs', 'hybrid'):
+            r_a = self.client.post('/v1/search', json={
+                'query': query, 'mode': mode, 'scope': 'documents', 'citation_key': 'obraA', 'limit': 5,
+            })
+            self.assertEqual(r_a.status_code, 200, r_a.text)
+            self.assertTrue(r_a.json()['index_ready'])
+            self.assertEqual([h['citation_key'] for h in r_a.json()['results']], ['obraA'])
+
+            for empty_key in ('sempdf', 'desconhecida'):
+                r_empty = self.client.post('/v1/search', json={
+                    'query': query, 'mode': mode, 'scope': 'documents', 'citation_key': empty_key, 'limit': 5,
+                })
+                self.assertEqual(r_empty.status_code, 200, r_empty.text)
+                self.assertEqual(r_empty.json()['results'], [], f'vazou resultado para {empty_key} em {mode}')
+
+            r_broad = self.client.post('/v1/search', json={
+                'query': query, 'mode': mode, 'scope': 'documents', 'limit': 5,
+            })
+            self.assertEqual(r_broad.status_code, 200, r_broad.text)
+            self.assertEqual({h['citation_key'] for h in r_broad.json()['results']}, {'obraA', 'obraC'})
+
+        # obraB tem PDF vinculado, mas sem trechos indexados:
+        # refined/paragraphs sinalizam índice indisponível; hybrid mantém escopo sem vazar outras obras.
+        self.assertEqual(
+            self.upload(fld, 'artigos/obraB.pdf', b'%PDF-1.4 obra B sem indice', citation_keys=['obraB']).status_code,
+            201,
+        )
+        for struct_mode in ('refined', 'paragraphs'):
+            r_struct = self.client.post('/v1/search', json={
+                'query': query, 'mode': struct_mode, 'scope': 'documents', 'citation_key': 'obraA', 'limit': 5,
+            })
+            self.assertEqual(r_struct.status_code, 200, r_struct.text)
+            self.assertFalse(r_struct.json()['index_ready'])
+            self.assertEqual(r_struct.json()['results'], [])
+
+        r_b_hybrid = self.client.post('/v1/search', json={
+            'query': query, 'mode': 'hybrid', 'scope': 'documents', 'citation_key': 'obraB', 'limit': 5,
+        })
+        self.assertEqual(r_b_hybrid.status_code, 200, r_b_hybrid.text)
+        self.assertTrue(r_b_hybrid.json()['index_ready'])
+        self.assertEqual(r_b_hybrid.json()['results'], [])
+
+        # Instância sem índice de PDFs: busca restrita a chave com PDF vinculado retorna index_ready=False
+        empty_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(empty_tmp.cleanup)
+        empty_app = create_app(data_dir=Path(empty_tmp.name) / 'data', auto_worker=False)
+        with TestClient(empty_app) as empty_client:
+            efld = empty_client.post('/v1/folders', json={'device_name': 'pc', 'label': 'sem-indice'}).json()['folder_id']
+            empty_client.post(
+                '/v1/imports',
+                data={'folder_id': efld, 'relative_path': 'referencias/a.bib',
+                      'sha256': checksum(b'@article{a2026,title={A},year=2026}'), 'base_version': '0'},
+                files={'file': ('a.bib', b'@article{a2026,title={A},year=2026}', 'application/octet-stream')},
+            )
+            pdf_raw = b'%PDF-1.4 sem embedding'
+            empty_client.post(
+                '/v1/imports',
+                data={'folder_id': efld, 'relative_path': 'artigos/a.pdf',
+                      'sha256': checksum(pdf_raw), 'base_version': '0', 'citation_keys': ['a2026']},
+                files={'file': ('a.pdf', pdf_raw, 'application/octet-stream')},
+            )
+            r_unready = empty_client.post('/v1/search', json={
+                'query': query, 'mode': 'hybrid', 'scope': 'documents', 'citation_key': 'a2026', 'limit': 5,
+            })
+            self.assertEqual(r_unready.status_code, 200)
+            self.assertFalse(r_unready.json()['index_ready'])
+            self.assertEqual(r_unready.json()['results'], [])
+
 
 class JointRankingTests(unittest.TestCase):
     """Testes de regressão da Issue #4: classificação conjunta notas+PDFs, filtros pré-corte e dedup."""

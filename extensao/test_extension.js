@@ -11,6 +11,8 @@ const { after, before, describe, it } = require('node:test');
 const { ApiError, RepertorioClient } = require('./apiClient');
 const {
   buildNoteTemplate,
+  expandClaimVerification,
+  extractClaimCitationKeys,
   formatCitation,
   formatClaimVerificationMarkdown,
   formatEvidenceMarkdown,
@@ -19,6 +21,8 @@ const {
   isFreeWritingPath,
   rules,
   slugifyTitle,
+  stripCitationsFromClaim,
+  verifyClaimWithClient,
 } = require('./core');
 const {
   buildCitationAnchor,
@@ -672,6 +676,60 @@ describe('apiClient.js + sync.js integration tests against live uvicorn', () => 
     assert.equal(resolvedV2.occurrences[1].uncertain, true);
     assert.equal(resolvedV2.occurrences[1].reason, 'source_revision_changed');
   });
+
+  it('verifies multiple cited keys, work without PDF, unknown key and unavailable index against live uvicorn', async () => {
+    const tokenOut = execFileSync(
+      PYTHON,
+      ['-B', '-X', 'utf8', path.join(REPO_ROOT, 'backend', 'tokens.py'), '--data', dataDir, 'criar', 'vscode-claim-scope'],
+      { encoding: 'utf8' },
+    );
+    const issued = JSON.parse(tokenOut.slice(tokenOut.indexOf('{'), tokenOut.lastIndexOf('}') + 1));
+    const client = new RepertorioClient({ baseUrl, getToken: async () => issued.token });
+    const folder = await client.registerFolder('vscode-claim-scope', 'conferencia-escopo');
+
+    await client.importFile({
+      folderId: folder.folder_id,
+      relativePath: 'referencias/escopo.bib',
+      bytes: Buffer.from([
+        '@article{compdf2026,title={Obra Com PDF},year=2026,doi={10.1/compdf2026}}',
+        '@article{sempdf2026,title={Obra Sem PDF},year=2026,doi={10.1/sempdf2026}}',
+      ].join('\n'), 'utf8'),
+      baseVersion: 0,
+    });
+    await client.importFile({
+      folderId: folder.folder_id,
+      relativePath: 'artigos/compdf2026.pdf',
+      bytes: Buffer.from('%PDF-1.4 compdf sem indice'),
+      baseVersion: 0,
+      citationKeys: ['compdf2026'],
+    });
+
+    const report = await verifyClaimWithClient(client, {
+      claim: 'O protocolo reduz a fila [@compdf2026; @sempdf2026; @desconhecida2026].',
+      fileName: 'artigo.md',
+      limit: 5,
+    });
+    assert.deepEqual(report.citedKeys, ['compdf2026', 'sempdf2026', 'desconhecida2026']);
+    assert.equal(report.checks[0].status, 'index_unavailable');
+    assert.equal(report.checks[1].status, 'no_support');
+    assert.equal(report.checks[1].noSupportReason, 'no_linked_documents');
+    assert.equal(report.checks[2].status, 'unknown_key');
+    assert.equal(report.expanded, null);
+
+    const md = formatClaimVerificationMarkdown(report);
+    assert.match(md, /Índice indisponível/);
+    assert.match(md, /não possui documento \(PDF\) vinculado/);
+    assert.match(md, /Chave desconhecida/);
+    assert.match(md, /Escopo respeitado/);
+    assert.doesNotMatch(md, /Sugestões em outras obras/);
+
+    const expandedReport = await expandClaimVerification(client, report, { limit: 5 });
+    assert.equal(expandedReport.expanded.requested, true);
+    assert.equal(expandedReport.expanded.status, 'index_unavailable');
+    const expandedMd = formatClaimVerificationMarkdown(expandedReport);
+    assert.match(expandedMd, /Sugestões em outras obras \(fora do escopo citado\)/);
+    assert.match(expandedMd, /Índice indisponível/);
+  });
 });
 
 describe('LocalEngine automatic lifecycle tests', () => {
@@ -1036,5 +1094,340 @@ describe('citations.js occurrence linking and hover tests', () => {
     assert.ok(pkg.contributes.commands.some(c => c.command === 'repertorio.rebindCitation'));
     assert.match(packSrc, /'citations\.js'/);
     assert.match(packSrc, /'003\.sql'/);
+  });
+});
+
+describe('claim verification scoping tests', () => {
+  it('extracts unique citation keys in order across formats and strips them cleanly from the query', () => {
+    assert.deepEqual(
+      extractClaimCitationKeys('A latência cai [@obraA; @obraB, p. 4] e depois [@obraA].', 'tese.md'),
+      ['obraA', 'obraB'],
+    );
+    assert.equal(
+      stripCitationsFromClaim('A latência cai [@obraA; @obraB, p. 4].', 'tese.md'),
+      'A latência cai.',
+    );
+
+    assert.deepEqual(
+      extractClaimCitationKeys('Resultado @silva2025. e também @costa2024.', 'texto.typ'),
+      ['silva2025', 'costa2024'],
+    );
+    assert.equal(
+      stripCitationsFromClaim('Resultado @silva2025 e também @costa2024.', 'texto.typ'),
+      'Resultado e também.',
+    );
+
+    assert.deepEqual(
+      extractClaimCitationKeys('Segundo \\citep[p. 4]{alfa2025, beta2024} e \\cite{alfa2025}.', 'artigo.tex'),
+      ['alfa2025', 'beta2024'],
+    );
+    assert.equal(
+      stripCitationsFromClaim('Segundo \\citep[p. 4]{alfa2025, beta2024}.', 'artigo.tex'),
+      'Segundo.',
+    );
+
+    // Ignora email, URL, código inline e comentários
+    const noisy = 'Contato a+b@dominio.com https://exemplo.com/@url `@codigo` <!-- [@oculto] --> Texto real [@real2026].';
+    assert.deepEqual(extractClaimCitationKeys(noisy, 'nota.md'), ['real2026']);
+    assert.equal(stripCitationsFromClaim('[@so_chave]', 'nota.md'), '[@so_chave]');
+  });
+
+  it('checks multiple works separately and never widens scope automatically', async () => {
+    const searchCalls = [];
+    const client = {
+      async health() { return { models: { cross: true } }; },
+      async listWorks() {
+        return {
+          works: [
+            { citation_key: 'obraA', title: 'Obra A', items_count: 1 },
+            { citation_key: 'obraB', title: 'Obra B', items_count: 1 },
+            { citation_key: 'obraC', title: 'Obra C', items_count: 1 },
+          ],
+        };
+      },
+      async search(params) {
+        searchCalls.push(params);
+        if (params.citationKey === 'obraA') {
+          return {
+            mode: 'refined',
+            index_ready: true,
+            insufficient_evidence: false,
+            results: [{ title: 'Obra A', citation_key: 'obraA', page: 3, ocr: false, logit: 1.2, text: 'Trecho em A.' }],
+          };
+        }
+        if (params.citationKey === 'obraB') {
+          return { mode: 'refined', index_ready: true, insufficient_evidence: false, results: [] };
+        }
+        throw new Error(`Busca inesperada fora do escopo: ${JSON.stringify(params)}`);
+      },
+    };
+
+    const report = await verifyClaimWithClient(client, {
+      claim: 'O método reduz a latência [@obraA; @obraB].',
+      fileName: 'tese.md',
+      limit: 5,
+    });
+
+    assert.equal(searchCalls.length, 2);
+    assert.equal(searchCalls[0].citationKey, 'obraA');
+    assert.equal(searchCalls[1].citationKey, 'obraB');
+    assert.equal(searchCalls[0].query, 'O método reduz a latência.');
+    assert.ok(searchCalls.every(c => Boolean(c.citationKey)));
+
+    assert.equal(report.checks[0].status, 'evidence_found');
+    assert.equal(report.checks[1].status, 'no_support');
+    assert.equal(report.checks[1].noSupportReason, 'no_matching_passages');
+
+    const md = formatClaimVerificationMarkdown(report);
+    assert.match(md, /## Resumo por chave citada/);
+    assert.match(md, /`@obraA`.*1 trecho\(s\)/);
+    assert.match(md, /`@obraB`.*sem apoio encontrado/);
+    assert.match(md, /Trecho em A\./);
+    assert.match(md, /não.*significa contradição explícita/i);
+    assert.match(md, /Escopo respeitado/);
+    assert.doesNotMatch(md, /Sugestões em outras obras/);
+  });
+
+  it('handles unknown keys alone and mixed with known keys without searching other works', async () => {
+    const searchCalls = [];
+    const client = {
+      async health() { return { models: { cross: false } }; },
+      async listWorks() {
+        return { works: [{ citation_key: 'obraA', title: 'Obra A', items_count: 1 }] };
+      },
+      async search(params) {
+        searchCalls.push(params);
+        if (params.citationKey === 'obraA') {
+          return {
+            mode: 'paragraphs',
+            index_ready: true,
+            insufficient_evidence: false,
+            results: [{ title: 'Obra A', citation_key: 'obraA', page: 2, text: 'Evidência A.' }],
+          };
+        }
+        throw new Error(`Busca indevida: ${JSON.stringify(params)}`);
+      },
+    };
+
+    const alone = await verifyClaimWithClient(client, {
+      claim: 'Afirmação sem obra @naoexiste2026.',
+      fileName: 'tese.typ',
+    });
+    assert.equal(searchCalls.length, 0);
+    assert.equal(alone.checks[0].status, 'unknown_key');
+    const aloneMd = formatClaimVerificationMarkdown(alone);
+    assert.match(aloneMd, /Chave desconhecida/);
+    assert.match(aloneMd, /não ampliada automaticamente|não foi ampliada automaticamente/);
+    assert.match(aloneMd, /não\*\* significa contradição explícita/);
+
+    const mixed = await verifyClaimWithClient(client, {
+      claim: 'Afirmação mista [@obraA; @naoexiste2026].',
+      fileName: 'tese.md',
+    });
+    assert.equal(searchCalls.length, 1);
+    assert.equal(searchCalls[0].citationKey, 'obraA');
+    assert.equal(mixed.checks[0].status, 'evidence_found');
+    assert.equal(mixed.checks[1].status, 'unknown_key');
+    const mixedMd = formatClaimVerificationMarkdown(mixed);
+    assert.match(mixedMd, /Evidência A\./);
+    assert.match(mixedMd, /Chave desconhecida/);
+  });
+
+  it('handles unavailable index and preserves citationKey during hybrid fallback', async () => {
+    const callsUnavail = [];
+    const clientUnavail = {
+      async health() { return { models: { cross: true } }; },
+      async listWorks() { return { works: [{ citation_key: 'obraA', title: 'Obra A', items_count: 1 }] }; },
+      async search(params) {
+        callsUnavail.push(params);
+        return { mode: params.mode, index_ready: false, results: [] };
+      },
+    };
+
+    const scopedUnavail = await verifyClaimWithClient(clientUnavail, {
+      claim: 'Afirmação [@obraA].',
+      fileName: 'tese.md',
+    });
+    assert.deepEqual(callsUnavail.map(c => [c.mode, c.citationKey]), [
+      ['refined', 'obraA'],
+      ['hybrid', 'obraA'],
+    ]);
+    assert.equal(scopedUnavail.checks[0].status, 'index_unavailable');
+    assert.match(formatClaimVerificationMarkdown(scopedUnavail), /Índice indisponível/);
+    assert.match(formatClaimVerificationMarkdown(scopedUnavail), /não\*\* indica apoio nem contradição explícita/);
+
+    const unscopedUnavail = await verifyClaimWithClient(clientUnavail, {
+      claim: 'Afirmação sem chave.',
+      fileName: 'tese.md',
+    });
+    assert.equal(unscopedUnavail.unscoped.status, 'index_unavailable');
+    assert.match(formatClaimVerificationMarkdown(unscopedUnavail), /não\*\* indica apoio nem contradição explícita/);
+
+    const callsFallback = [];
+    const clientFallback = {
+      async health() { return { models: { cross: true } }; },
+      async listWorks() { return { works: [{ citation_key: 'obraA', title: 'Obra A', items_count: 1 }] }; },
+      async search(params) {
+        callsFallback.push(params);
+        if (params.mode === 'refined') {
+          return { mode: 'refined', index_ready: false, results: [] };
+        }
+        return {
+          mode: 'hybrid',
+          index_ready: true,
+          results: [{ title: 'Obra A', citation_key: 'obraA', page: 4, text: 'Fallback híbrido em A.' }],
+        };
+      },
+    };
+    const recovered = await verifyClaimWithClient(clientFallback, {
+      claim: 'Afirmação [@obraA].',
+      fileName: 'tese.md',
+    });
+    assert.deepEqual(callsFallback.map(c => [c.mode, c.citationKey]), [
+      ['refined', 'obraA'],
+      ['hybrid', 'obraA'],
+    ]);
+    assert.equal(recovered.checks[0].status, 'evidence_found');
+    assert.equal(recovered.mode, 'hybrid');
+  });
+
+  it('distinguishes lack of support, insufficient evidence and work without linked PDF from contradiction', async () => {
+    const searchCalls = [];
+    const client = {
+      async health() { return { models: { cross: true } }; },
+      async listWorks() {
+        return {
+          works: [
+            { citation_key: 'sempdf', title: 'Só BibTeX', items_count: 0 },
+            { citation_key: 'fraco', title: 'Apoio Fraco', items_count: 1 },
+            { citation_key: 'vazio', title: 'Sem Match', items_count: 1 },
+          ],
+        };
+      },
+      async search(params) {
+        searchCalls.push(params);
+        if (params.citationKey === 'fraco') {
+          return {
+            mode: 'refined',
+            index_ready: true,
+            insufficient_evidence: true,
+            warning: 'Possível evidência insuficiente.',
+            results: [{ title: 'Apoio Fraco', citation_key: 'fraco', page: 6, logit: -1.1, text: 'Tema vizinho.' }],
+          };
+        }
+        return { mode: 'refined', index_ready: true, insufficient_evidence: false, results: [] };
+      },
+    };
+
+    const report = await verifyClaimWithClient(client, {
+      claim: 'Afirmação [@sempdf; @fraco; @vazio].',
+      fileName: 'tese.md',
+    });
+    assert.deepEqual(searchCalls.map(c => c.citationKey), ['fraco', 'vazio']);
+    assert.equal(report.checks[0].status, 'no_support');
+    assert.equal(report.checks[0].noSupportReason, 'no_linked_documents');
+    assert.equal(report.checks[1].status, 'insufficient_evidence');
+    assert.equal(report.checks[2].status, 'no_support');
+    assert.equal(report.checks[2].noSupportReason, 'no_matching_passages');
+
+    const md = formatClaimVerificationMarkdown(report);
+    assert.match(md, /não possui documento \(PDF\) vinculado/);
+    assert.match(md, /Possível falta de apoio/);
+    assert.match(md, /não\*\* equivale a contradição explícita/);
+    assert.match(md, /não\*\* significa contradição explícita/);
+  });
+
+  it('expands to other works only when requested and marks suggestions as outside scope', async () => {
+    const searchCalls = [];
+    const client = {
+      async health() { return { models: { cross: false } }; },
+      async listWorks() {
+        return {
+          works: [
+            { citation_key: 'obraA', title: 'Obra A', items_count: 1 },
+            { citation_key: 'obraB', title: 'Obra B', items_count: 1 },
+            { citation_key: 'obraC', title: 'Obra C', items_count: 1 },
+          ],
+        };
+      },
+      async search(params) {
+        searchCalls.push(params);
+        if (params.citationKey) {
+          return {
+            mode: 'paragraphs',
+            index_ready: true,
+            results: params.citationKey === 'obraA'
+              ? [{ item_id: 'item-a', title: 'Obra A', citation_key: 'obraA', page: 1, text: 'Trecho citado A.' }]
+              : [],
+          };
+        }
+        return {
+          mode: 'paragraphs',
+          index_ready: true,
+          results: [
+            null,
+            { item_id: 'item-a', title: 'Obra A', citation_key: 'obraA', page: 1, text: 'Trecho citado A.' },
+            { item_id: 'item-a', title: 'Obra A (outra chave)', citation_key: 'aliasA', page: 2, text: 'Mesmo PDF de A.' },
+            { item_id: 'item-c', title: 'Obra C', citation_key: 'obraC', page: 8, text: 'Sugestão externa C.' },
+          ],
+        };
+      },
+    };
+
+    const initial = await verifyClaimWithClient(client, {
+      claim: 'Afirmação [@obraA; @obraB].',
+      fileName: 'tese.md',
+      limit: 5,
+    });
+    assert.equal(searchCalls.filter(c => !c.citationKey).length, 0);
+
+    const expanded = await expandClaimVerification(client, initial, { limit: 5 });
+    const broadCalls = searchCalls.filter(c => !c.citationKey);
+    assert.equal(broadCalls.length, 1);
+    assert.equal(expanded.expanded.status, 'suggestions_found');
+    assert.equal(expanded.expanded.excludedCitedCount, 3);
+    assert.equal(expanded.expanded.results.length, 1);
+    assert.equal(expanded.expanded.results[0].citation_key, 'obraC');
+    assert.equal(expanded.expanded.results[0].outside_scope, true);
+
+    const md = formatClaimVerificationMarkdown(expanded);
+    assert.match(md, /Sugestões em outras obras \(fora do escopo citado\)/);
+    assert.match(md, /Sugestão 1 \(fora do escopo\): Obra C/);
+    assert.match(md, /\*\*Sugestão fora do escopo\*\*/);
+    assert.match(md, /Sugestão externa C\./);
+
+    // Ampliação sem resultados em outras obras
+    const noOtherClient = {
+      async search() {
+        return {
+          mode: 'paragraphs',
+          index_ready: true,
+          results: [{ title: 'Obra A', citation_key: 'obraA', page: 1, text: 'Apenas citada.' }],
+        };
+      },
+    };
+    const expEmpty = await expandClaimVerification(noOtherClient, initial, { limit: 5 });
+    assert.equal(expEmpty.expanded.status, 'no_support');
+    assert.match(formatClaimVerificationMarkdown(expEmpty), /Sem apoio encontrado em outras obras/);
+    assert.match(formatClaimVerificationMarkdown(expEmpty), /não\*\* significa contradição explícita/);
+
+    // Ampliação com índice indisponível
+    const unavailClient = {
+      async search() { return { mode: 'hybrid', index_ready: false, results: [] }; },
+    };
+    const expUnavail = await expandClaimVerification(unavailClient, initial, { limit: 5 });
+    assert.equal(expUnavail.expanded.status, 'index_unavailable');
+    assert.match(formatClaimVerificationMarkdown(expUnavail), /Índice indisponível/);
+  });
+
+  it('keeps extension.js and package.json claim verification scoping contracts intact', () => {
+    const extSrc = fs.readFileSync(path.join(__dirname, 'extension.js'), 'utf8');
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+
+    assert.match(extSrc, /verifyClaimWithClient/);
+    assert.match(extSrc, /expandClaimVerification/);
+    assert.match(extSrc, /registerCodeLensProvider\(\{\s*scheme:\s*EVIDENCE_SCHEME\s*\}/);
+    assert.doesNotMatch(extSrc, /let usedKey = citationKey \|\| ''/);
+    assert.ok(pkg.contributes.commands.some(c => c.command === 'repertorio.expandClaimVerification'));
   });
 });

@@ -9,12 +9,14 @@ const { ApiError, RepertorioClient } = require('./apiClient');
 const {
   MODE_LABELS,
   buildNoteTemplate,
+  expandClaimVerification,
   formatCitation,
   formatClaimVerificationMarkdown,
   formatEvidenceMarkdown,
   formatScore,
   isFreeWritingPath,
   slugifyTitle,
+  verifyClaimWithClient,
 } = require('./core');
 const {
   buildCitationAnchor,
@@ -24,7 +26,7 @@ const {
   formatCitationHoverParts,
   resolveDocumentCitations,
 } = require('./citations');
-const { extractCitations, extractSentenceAt, lintDocument } = require('./linter');
+const { extractSentenceAt, lintDocument } = require('./linter');
 const { LocalEngine, resolvePaths } = require('./localServer');
 const { isInsideOrEqual, loadState, syncFolder, validateWatchDir } = require('./sync');
 
@@ -183,12 +185,39 @@ function activate(ctx) {
 
   // Visualizador virtual somente leitura de evidências
   const evidenceStore = new Map();
+  const claimReports = new Map();
+  let lastClaimReportUri = null;
   let evidenceSeq = 0;
   const evidenceEmitter = new v.EventEmitter();
+  const claimCodeLensEmitter = new v.EventEmitter();
   sub(evidenceEmitter);
+  sub(claimCodeLensEmitter);
   sub(v.workspace.registerTextDocumentContentProvider(EVIDENCE_SCHEME, {
     onDidChange: evidenceEmitter.event,
     provideTextDocumentContent: uri => evidenceStore.get(uri.toString()) || '',
+  }));
+  sub(v.languages.registerCodeLensProvider({ scheme: EVIDENCE_SCHEME }, {
+    onDidChangeCodeLenses: claimCodeLensEmitter.event,
+    provideCodeLenses(doc) {
+      const entry = claimReports.get(doc.uri.toString());
+      if (
+        !entry
+        || !entry.report
+        || !entry.report.citedKeys.length
+        || entry.report.expanded
+        || entry.report.checks.every(ch => ch.status === 'index_unavailable')
+      ) {
+        return [];
+      }
+      const range = new v.Range(0, 0, 0, 0);
+      return [
+        new v.CodeLens(range, {
+          title: 'Ampliar busca para outras obras do acervo (sugestões fora do escopo)',
+          command: 'repertorio.expandClaimVerification',
+          arguments: [{ uri: doc.uri.toString() }],
+        }),
+      ];
+    },
   }));
 
   async function openEvidencePreview(hit, query, mode) {
@@ -1617,6 +1646,67 @@ function activate(ctx) {
     }
   });
 
+  function rememberClaimReport(uri, report, limit) {
+    const key = uri.toString();
+    claimReports.delete(key);
+    claimReports.set(key, { uri, report, limit });
+    lastClaimReportUri = key;
+    while (claimReports.size > 20) {
+      const oldestKey = claimReports.keys().next().value;
+      claimReports.delete(oldestKey);
+      evidenceStore.delete(oldestKey);
+      if (lastClaimReportUri === oldestKey) lastClaimReportUri = null;
+    }
+    claimCodeLensEmitter.fire();
+  }
+
+  async function runExpandClaimReport(targetUriStr) {
+    const activeUri = ui.activeTextEditor && ui.activeTextEditor.document.uri.scheme === EVIDENCE_SCHEME
+      ? ui.activeTextEditor.document.uri.toString()
+      : null;
+    const key = targetUriStr
+      || (activeUri && claimReports.has(activeUri) ? activeUri : null)
+      || lastClaimReportUri;
+    const entry = key ? claimReports.get(key) : null;
+    if (!entry || !entry.report || !entry.report.citedKeys.length) {
+      ui.showInformationMessage('Nenhuma conferência de afirmação com chaves citadas disponível para ampliar.');
+      return;
+    }
+    if (entry.report.expanded) {
+      ui.showInformationMessage('Esta conferência já inclui sugestões de outras obras.');
+      const doc = await v.workspace.openTextDocument(entry.uri);
+      await ui.showTextDocument(doc, { viewColumn: v.ViewColumn.Beside, preview: true, preserveFocus: false });
+      return;
+    }
+    if (entry.expanding) return;
+    entry.expanding = true;
+    try {
+      const updated = await ui.withProgress(
+        { location: v.ProgressLocation.Notification, title: 'Buscando sugestões em outras obras…' },
+        async () => {
+          const { client: c } = await ensureApiReady();
+          return expandClaimVerification(c, entry.report, { limit: entry.limit });
+        },
+      );
+      entry.report = updated;
+      if (claimReports.get(key) === entry) {
+        evidenceStore.set(entry.uri.toString(), formatClaimVerificationMarkdown(updated));
+        evidenceEmitter.fire(entry.uri);
+        claimCodeLensEmitter.fire();
+        const doc = await v.workspace.openTextDocument(entry.uri);
+        await ui.showTextDocument(doc, { viewColumn: v.ViewColumn.Beside, preview: true, preserveFocus: false });
+      }
+    } catch (err) {
+      ui.showErrorMessage(`Falha ao ampliar conferência: ${err && err.message || err}`);
+    } finally {
+      entry.expanding = false;
+    }
+  }
+
+  cmd('expandClaimVerification', async args => {
+    await runExpandClaimReport(args && args.uri);
+  });
+
   cmd('verifyClaim', async () => {
     const editor = ui.activeTextEditor;
     let claim = '';
@@ -1628,48 +1718,56 @@ function activate(ctx) {
     claim = await ui.showInputBox({
       title: 'Repertório · Conferir afirmação na biblioteca',
       value: claim,
-      prompt: 'Afirmação a conferir (se houver @chave ou \\cite{chave}, prioriza essa fonte).',
+      prompt: 'Afirmação a conferir (se houver @chave ou \\cite{chave}, confere cada obra citada separadamente sem ampliar automaticamente).',
       placeHolder: 'Ex.: O cancelamento antecipado reduz o processamento descartado.',
     });
     if (!claim || !claim.trim()) return;
 
-    const cited = extractCitations(claim, editor ? editor.document.fileName : '');
-    const citationKey = cited.length ? cited[0].key : undefined;
+    const cfg = getConfig();
+    const limit = cfg.searchLimit || 5;
+    const fileName = editor ? editor.document.fileName : '';
 
     try {
-      const { response, modeUsed, scopedKey } = await ui.withProgress(
+      const report = await ui.withProgress(
         { location: v.ProgressLocation.Notification, title: 'Conferindo afirmação na biblioteca…' },
         async () => {
           const { client: c } = await ensureApiReady();
-          const h = await c.health().catch(() => ({}));
-          const preferredMode = h.models && h.models.cross ? 'refined' : 'paragraphs';
-          let resp = await c.search({ query: claim.trim(), mode: preferredMode, scope: 'documents', citationKey, limit: 5 });
-          let activeMode = resp.mode || preferredMode;
-          if (!resp.index_ready) {
-            resp = await c.search({ query: claim.trim(), mode: 'hybrid', scope: 'documents', citationKey, limit: 5 });
-            activeMode = resp.mode || 'hybrid';
-          }
-          let usedKey = citationKey || '';
-          if (citationKey && (!resp.results || !resp.results.length)) {
-            resp = await c.search({ query: claim.trim(), mode: activeMode, scope: 'documents', limit: 5 });
-            usedKey = '';
-          }
-          return { response: resp, modeUsed: activeMode, scopedKey: usedKey };
+          return verifyClaimWithClient(c, {
+            claim: claim.trim(),
+            fileName,
+            limit,
+          });
         },
       );
       evidenceSeq += 1;
       const uri = v.Uri.parse(`${EVIDENCE_SCHEME}:/conferencia-${evidenceSeq}.md`);
-      evidenceStore.set(
-        uri.toString(),
-        formatClaimVerificationMarkdown({
-          claim: claim.trim(),
-          citationKey: scopedKey,
-          response,
-          mode: modeUsed,
-        }),
-      );
+      evidenceStore.set(uri.toString(), formatClaimVerificationMarkdown(report));
+      rememberClaimReport(uri, report, limit);
       const doc = await v.workspace.openTextDocument(uri);
       await ui.showTextDocument(doc, { viewColumn: v.ViewColumn.Beside, preview: true, preserveFocus: false });
+
+      if (report.citedKeys.length > 0) {
+        const allIndexUnavailable = report.checks.every(ch => ch.status === 'index_unavailable');
+        if (allIndexUnavailable) {
+          ui.showWarningMessage('Índice de PDFs indisponível para conferir a afirmação nas obras citadas.');
+        } else {
+          const withEvidence = report.checks.filter(ch => ch.status === 'evidence_found' || ch.status === 'insufficient_evidence').length;
+          const withoutSupport = report.checks.filter(ch => ch.status === 'no_support').length;
+          const unknown = report.checks.filter(ch => ch.status === 'unknown_key').length;
+          const unavailable = report.checks.filter(ch => ch.status === 'index_unavailable').length;
+          const summaryParts = [`${withEvidence} com trecho(s)`];
+          if (withoutSupport) summaryParts.push(`${withoutSupport} sem apoio`);
+          if (unknown) summaryParts.push(`${unknown} desconhecida(s)`);
+          if (unavailable) summaryParts.push(`${unavailable} índice indisponível`);
+          const action = await ui.showInformationMessage(
+            `Conferência restrita às ${report.citedKeys.length} chave(s) citada(s) (${summaryParts.join(', ')}).`,
+            'Ampliar para outras obras',
+          );
+          if (action === 'Ampliar para outras obras') {
+            await runExpandClaimReport(uri.toString());
+          }
+        }
+      }
     } catch (err) {
       ui.showErrorMessage(`Falha ao conferir afirmação: ${err && err.message || err}`);
     }

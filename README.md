@@ -1,8 +1,9 @@
 # Repertório
 
-Biblioteca pessoal com busca multilíngue e assistente de escrita para VS Code. O fluxo começa com uma nota Markdown, um PDF ou uma referência BibTeX. A extensão envia mudanças ao serviço, que registra versões, extrai texto e mantém índices para consulta. Ao selecionar uma frase, é possível pesquisar passagens e inserir citações em Markdown, Typst e LaTeX mantendo a sintaxe padrão — cada ocorrência inserida fica vinculada no banco à revisão, página, trecho, contexto e origem OCR do PDF ou nota, permitindo ver a passagem no hover, abrir o PDF na página exata e sinalizar vínculos incertos após edições. A conferência de evidência ainda exige leitura humana.
+Biblioteca pessoal com busca multilíngue e assistente de escrita para VS Code. O fluxo começa com uma nota Markdown, um PDF ou uma referência BibTeX. A extensão envia mudanças ao serviço, que registra versões, extrai texto e mantém índices para consulta. Ao selecionar uma frase, é possível pesquisar passagens e inserir citações em Markdown, Typst e LaTeX mantendo a sintaxe padrão — cada ocorrência inserida fica vinculada no banco à revisão, página, trecho, contexto e origem OCR do PDF ou nota, permitindo ver a passagem no hover, abrir o PDF na página exata e sinalizar vínculos incertos após edições. A conferência de evidência ainda exige leitura humana e respeita cada chave citada na afirmação (ampliando para outras obras apenas a pedido).
 
 - [Atualizar a instalação local](docs/atualizacao.md)
+- [Conferência de afirmações com escopo](docs/conferencia-afirmacoes.md)
 - [Avaliação ampliada de relevância](docs/avaliacao-relevancia.md)
 - [Rascunhos para o GitHub Issues](docs/README.md)
 - [Backend e persistência](backend/README.md) · [Extensão](extensao/package.json) · [Implantação](deploy/README.md)
